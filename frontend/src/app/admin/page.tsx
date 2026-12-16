@@ -13,6 +13,7 @@ import {
   getAdminSelfieImageUrl,
   getPublicImageDownloadUrl,
   getPublicImagePreviewUrl,
+  refreshAdminDriveLink,
   type AdminDriveImageItem,
   type AdminDriveLinkStatus,
   type AdminSelfieItem,
@@ -30,6 +31,7 @@ export default function AdminPage() {
   const [limit, setLimit] = useState(48);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -78,47 +80,28 @@ export default function AdminPage() {
       void fetchAdminDriveLink().then(setStatus).catch(() => {});
       void loadImages(limit);
     }, 3000);
-    const handleDeleteSelfie = async (selfieId: number) => {
-    setDeletingSelfieId(selfieId);
+    return () => clearInterval(t);
+  }, [status?.status, limit, loadImages]);
+
+  const handleRefreshDrive = async () => {
+    setRefreshing(true);
     setErr(null);
     setMsg(null);
     try {
-      await deleteAdminSelfie(selfieId);
-      setSelfies((prev) => prev.filter((s) => s.id !== selfieId));
-      setTotalSelfies((prev) => Math.max(0, prev - 1));
-      setMsg(`Deleted selfie #${selfieId} from database and storage.`);
+      const res = await refreshAdminDriveLink();
+      setStatus(res);
+      await Promise.all([loadImages(limit), loadSelfies()]);
+      setMsg(
+        res.status === "indexing"
+          ? `Found new Drive images (${res.indexed_images} of ${res.total_images} indexed so far). Continuing in background...`
+          : `Refreshed Drive folder: ${res.indexed_images} of ${res.total_images} image(s) indexed.`
+      );
     } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : "Failed to delete selfie.");
+      setErr(e2 instanceof Error ? e2.message : "Failed to refresh Drive images.");
     } finally {
-      setDeletingSelfieId(null);
+      setRefreshing(false);
     }
   };
-
-  const handleDownloadPhoto = async (driveImageId: number, filename: string) => {
-    setDownloadingId(driveImageId);
-    try {
-      const res = await fetch(getPublicImageDownloadUrl(driveImageId), {
-        credentials: "include",
-      });
-      if (!res.ok) throw new Error(`Download failed (${res.status})`);
-      const blob = await res.blob();
-      const blobUrl = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = blobUrl;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
-    } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : "Failed to download image.");
-    } finally {
-      setDownloadingId(null);
-    }
-  };
-
-  return () => clearInterval(t);
-  }, [status?.status, limit, loadImages]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -265,14 +248,24 @@ export default function AdminPage() {
             {busy ? "Working..." : "Connect & Index Folder"}
           </button>
           {status?.folder_id || status?.share_url ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleDelete()}
-              className="w-full cursor-pointer rounded-lg border border-rose-200 bg-rose-50 px-5 py-2.5 text-sm font-medium text-rose-800 transition hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200 dark:hover:bg-rose-950/60"
-            >
-              Delete Drive Link
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={busy || refreshing}
+                onClick={() => void handleRefreshDrive()}
+                className="w-full cursor-pointer rounded-lg border border-slate-300 bg-white px-5 py-2.5 text-sm font-medium text-slate-800 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:hover:bg-zinc-800"
+              >
+                {refreshing ? "Refreshing..." : "Refresh Images"}
+              </button>
+              <button
+                type="button"
+                disabled={busy || refreshing}
+                onClick={() => void handleDelete()}
+                className="w-full cursor-pointer rounded-lg border border-rose-200 bg-rose-50 px-5 py-2.5 text-sm font-medium text-rose-800 transition hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200 dark:hover:bg-rose-950/60"
+              >
+                Delete Drive Link
+              </button>
+            </>
           ) : null}
         </div>
       </form>
@@ -391,10 +384,11 @@ export default function AdminPage() {
           </h2>
           <button
             type="button"
-            onClick={() => void loadImages(limit)}
-            className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+            disabled={refreshing || !(status?.folder_id || status?.share_url)}
+            onClick={() => void handleRefreshDrive()}
+            className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
           >
-            Refresh Images
+            {refreshing ? "Refreshing..." : "Refresh Images"}
           </button>
         </div>
 

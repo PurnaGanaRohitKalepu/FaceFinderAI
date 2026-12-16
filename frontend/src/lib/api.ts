@@ -453,6 +453,17 @@ export async function connectAdminDriveLink(shareUrl: string): Promise<AdminDriv
   return (await res.json()) as AdminDriveLinkStatus;
 }
 
+export async function refreshAdminDriveLink(): Promise<AdminDriveLinkStatus> {
+  const res = await apiFetch("/api/v1/admin/drive-link/refresh", {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { detail?: string };
+    throw new Error(body.detail || `Failed to refresh Drive folder (${res.status})`);
+  }
+  return (await res.json()) as AdminDriveLinkStatus;
+}
+
 export async function deleteAdminDriveLink(): Promise<AdminDriveLinkStatus> {
   const res = await apiFetch("/api/v1/admin/drive-link", {
     method: "DELETE",

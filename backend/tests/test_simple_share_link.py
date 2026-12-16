@@ -526,3 +526,79 @@ def test_csrf_blocks_evil_origin_and_allows_dev_lan(db_session) -> None:
         headers={"Origin": "https://192.168.29.183:3000"},
     )
     assert lan_res.status_code == 200
+
+
+def test_refresh_and_auto_sync_picks_up_new_drive_images(db_session, monkeypatch) -> None:
+    sf_service._LAST_AUTO_SYNC_BY_FOLDER.clear()
+    drive_items = [
+        {"id": "img-1", "name": "initial.jpg", "mimeType": "image/jpeg", "md5Checksum": "m1", "size": "100"},
+    ]
+    downloaded: list[str] = []
+
+    monkeypatch.setattr(sf_service, "list_shared_folder_images", lambda _fid, access_token=None: list(drive_items))
+
+    def fake_stream(file_id, dest_path, max_bytes, access_token=None, thumbnail_link=None):
+        downloaded.append(file_id)
+        dest_path.write_bytes(file_id.encode("utf-8"))
+        return len(file_id)
+
+    monkeypatch.setattr(sf_service, "stream_shared_file", fake_stream)
+
+    vec_user = [1.0, 0.0] + [0.0] * 126
+
+    def fake_extract(path):
+        return [
+            face_pipeline.DetectedFaceResult(
+                bbox_x=10,
+                bbox_y=10,
+                bbox_w=60,
+                bbox_h=60,
+                confidence=0.96,
+                blur_score=100.0,
+                quality_passed=True,
+                quality_reason="ok",
+                orientation_deg=0,
+                model_name="yunet+sface",
+                embedding=vec_user,
+            )
+        ]
+
+    monkeypatch.setattr(sf_service, "extract_faces_and_embeddings", fake_extract)
+    monkeypatch.setattr("app.api.simple.extract_faces_and_embeddings", fake_extract)
+
+    # 1. Initial connect indexes img-1
+    r1 = client.post(
+        "/api/v1/admin/drive-link",
+        json={"share_url": "https://drive.google.com/drive/folders/1SyncFolderTest"},
+    )
+    assert r1.status_code == 200
+    assert r1.json()["indexed_images"] == 1
+    assert downloaded == ["img-1"]
+
+    # 2. Admin clicks Refresh after img-2 is uploaded to Drive -> only img-2 downloaded
+    drive_items.append(
+        {"id": "img-2", "name": "added_by_admin_refresh.jpg", "mimeType": "image/jpeg", "md5Checksum": "m2", "size": "100"}
+    )
+    downloaded.clear()
+    r2 = client.post("/api/v1/admin/drive-link/refresh")
+    assert r2.status_code == 200
+    assert r2.json()["total_images"] == 2
+    assert r2.json()["indexed_images"] == 2
+    assert downloaded == ["img-2"]
+
+    # 3. img-3 is uploaded to Drive and user immediately searches with a selfie -> auto-synced & returned
+    sf_service._LAST_AUTO_SYNC_BY_FOLDER.clear()
+    drive_items.append(
+        {"id": "img-3", "name": "new_upload_on_selfie.jpg", "mimeType": "image/jpeg", "md5Checksum": "m3", "size": "100"}
+    )
+    downloaded.clear()
+    r3 = client.post(
+        "/api/v1/public/selfie-search",
+        files={"file": ("selfie.jpg", _make_jpeg_bytes(), "image/jpeg")},
+    )
+    assert r3.status_code == 200
+    body = r3.json()
+    assert downloaded == ["img-3"]
+    assert body["indexed_images"] == 3
+    names = {item["image_name"] for item in body["results"]}
+    assert names == {"initial.jpg", "added_by_admin_refresh.jpg", "new_upload_on_selfie.jpg"}

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 import tempfile
+import threading
 from urllib.parse import quote
 import uuid
 
@@ -36,6 +37,9 @@ _FOLDER_PATTERNS = (
     re.compile(r"[?&]id=([a-zA-Z0-9_-]+)"),
     re.compile(r"^([a-zA-Z0-9_-]{10,})$"),
 )
+
+_SYNC_CHECK_LOCK = threading.Lock()
+_LAST_AUTO_SYNC_BY_FOLDER: dict[int, float] = {}
 
 
 def extract_folder_id(share_url: str) -> str:
@@ -198,6 +202,203 @@ def _process_drive_item_worker(
         tmp_path.unlink(missing_ok=True)
 
 
+def _index_drive_items(
+    db: Session,
+    config: SharedFolderConfig,
+    items: list[dict],
+    existing_by_id: dict[str, DriveImage],
+    access_token: str | None,
+    initial_indexed_count: int,
+    extract_faces: bool,
+    max_image_size_bytes: int,
+) -> int:
+    """Download, fingerprint, and extract face embeddings for a batch of Drive items."""
+    indexed_count = initial_indexed_count
+    batch_pending_commit = 0
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [
+            pool.submit(
+                _process_drive_item_worker,
+                item,
+                max_image_size_bytes,
+                access_token,
+                extract_faces,
+            )
+            for item in items
+        ]
+        for fut in as_completed(futures):
+            res = fut.result()
+            item = res["item"]
+            file_id = item["id"]
+            existing = existing_by_id.get(file_id)
+            if existing is None:
+                existing = DriveImage(
+                    folder_config_id=config.id,
+                    drive_file_id=file_id,
+                    name=item["name"],
+                    mime_type=item["mimeType"],
+                    md5_checksum=item.get("md5Checksum"),
+                    size_bytes=int(item["size"]) if item.get("size") else None,
+                    drive_source=DriveSource.MY_DRIVE.value,
+                    indexing_status=IndexingStatus.PENDING.value,
+                )
+                db.add(existing)
+                db.flush()
+                existing_by_id[file_id] = existing
+            else:
+                existing.name = item["name"]
+                existing.mime_type = item["mimeType"]
+                existing.md5_checksum = item.get("md5Checksum")
+                existing.size_bytes = int(item["size"]) if item.get("size") else existing.size_bytes
+                existing.is_deleted = False
+
+            if not res["ok"]:
+                existing.indexing_status = IndexingStatus.FAILED.value
+                existing.indexing_error = res["error"]
+            else:
+                existing.local_sha256 = res["sha256"]
+                existing.validated_size_bytes = res["size_bytes"]
+                existing.indexing_status = IndexingStatus.INDEXED.value
+                existing.indexing_error = None
+                existing.last_indexed_at = datetime.now(timezone.utc)
+                faces = res["faces"]
+                if extract_faces:
+                    db.execute(
+                        delete(FaceEmbedding).where(FaceEmbedding.drive_image_id == existing.id)
+                    )
+                    for face in faces:
+                        db.add(
+                            FaceEmbedding(
+                                folder_config_id=config.id,
+                                drive_image_id=existing.id,
+                                bbox_x=face.bbox_x,
+                                bbox_y=face.bbox_y,
+                                bbox_w=face.bbox_w,
+                                bbox_h=face.bbox_h,
+                                confidence=face.confidence,
+                                blur_score=face.blur_score,
+                                quality_passed=face.quality_passed,
+                                quality_reason=face.quality_reason,
+                                orientation_deg=face.orientation_deg,
+                                model_name=face.model_name,
+                                embedding=face.embedding,
+                            )
+                        )
+                    existing.face_count = len(faces)
+                    existing.face_scan_status = "scanned" if faces else "no_faces"
+                indexed_count += 1
+
+            batch_pending_commit += 1
+            if batch_pending_commit >= 10:
+                config.indexed_images = indexed_count
+                db.commit()
+                batch_pending_commit = 0
+
+    return indexed_count
+
+
+def _diff_folder_items(
+    db: Session,
+    config: SharedFolderConfig,
+    items: list[dict],
+) -> tuple[dict[str, DriveImage], list[dict], int]:
+    """Compute new/modified Drive items and soft-delete any files removed from Drive."""
+    existing_rows = db.execute(
+        select(DriveImage).where(DriveImage.folder_config_id == config.id)
+    ).scalars()
+    existing_by_id = {row.drive_file_id: row for row in existing_rows}
+
+    live_ids = {item["id"] for item in items}
+    for file_id, existing in existing_by_id.items():
+        if file_id not in live_ids and not existing.is_deleted:
+            existing.is_deleted = True
+            db.execute(delete(FaceEmbedding).where(FaceEmbedding.drive_image_id == existing.id))
+
+    to_process: list[dict] = []
+    indexed_count = 0
+    for item in items:
+        existing = existing_by_id.get(item["id"])
+        if (
+            existing is not None
+            and not existing.is_deleted
+            and existing.indexing_status == IndexingStatus.INDEXED.value
+            and existing.md5_checksum == item.get("md5Checksum")
+        ):
+            indexed_count += 1
+        else:
+            if existing is not None and existing.is_deleted:
+                existing.is_deleted = False
+                if existing.indexing_status == IndexingStatus.INDEXED.value and existing.md5_checksum == item.get("md5Checksum"):
+                    # Need embeddings re-extracted since embeddings were purged on soft-delete
+                    existing.indexing_status = IndexingStatus.PENDING.value
+            to_process.append(item)
+
+    return existing_by_id, to_process, indexed_count
+
+
+def sync_incremental_folder_updates(
+    db: Session,
+    config: SharedFolderConfig,
+    access_token: str | None = None,
+    max_inline: int = 15,
+    min_interval_seconds: float = 0.0,
+) -> tuple[SharedFolderConfig, list[dict], bool]:
+    """Incrementally sync newly added/changed/deleted Google Drive images without re-indexing unchanged ones.
+
+    Returns ``(config, remaining_all_items_for_background, needs_background)``.
+    """
+    import time
+
+    if min_interval_seconds > 0:
+        now = time.monotonic()
+        with _SYNC_CHECK_LOCK:
+            last = _LAST_AUTO_SYNC_BY_FOLDER.get(config.id, 0.0)
+            if now - last < min_interval_seconds:
+                return config, [], False
+            _LAST_AUTO_SYNC_BY_FOLDER[config.id] = now
+
+    settings = get_settings()
+    items = list_shared_folder_images(config.folder_id, access_token=access_token)
+    with _SYNC_CHECK_LOCK:
+        _LAST_AUTO_SYNC_BY_FOLDER[config.id] = time.monotonic()
+
+    existing_by_id, to_process, indexed_count = _diff_folder_items(db, config, items)
+    config.total_images = len(items)
+    config.last_error = None
+
+    if not to_process:
+        config.indexed_images = indexed_count
+        if config.status != "error":
+            config.status = "ready"
+        db.commit()
+        db.refresh(config)
+        return config, [], False
+
+    inline_batch = to_process[:max_inline]
+    remaining_count = len(to_process) - len(inline_batch)
+
+    config.status = "indexing" if remaining_count > 0 else "ready"
+    config.indexed_images = indexed_count
+    db.commit()
+
+    indexed_count = _index_drive_items(
+        db=db,
+        config=config,
+        items=inline_batch,
+        existing_by_id=existing_by_id,
+        access_token=access_token,
+        initial_indexed_count=indexed_count,
+        extract_faces=settings.face_extraction_enabled,
+        max_image_size_bytes=settings.max_image_size_bytes,
+    )
+
+    config.indexed_images = indexed_count
+    config.status = "indexing" if remaining_count > 0 else "ready"
+    db.commit()
+    db.refresh(config)
+    return config, items, remaining_count > 0
+
+
 def sync_and_index_shared_folder(
     db: Session,
     share_url: str,
@@ -233,101 +434,20 @@ def sync_and_index_shared_folder(
             else list_shared_folder_images(folder_id, access_token=access_token)
         )
         config.total_images = len(items)
-
-        existing_rows = db.execute(
-            select(DriveImage).where(DriveImage.folder_config_id == config.id)
-        ).scalars()
-        existing_by_id = {row.drive_file_id: row for row in existing_rows}
-
-        to_process: list[dict] = []
-        indexed_count = 0
-        for item in items:
-            existing = existing_by_id.get(item["id"])
-            if (
-                existing is not None
-                and existing.indexing_status == IndexingStatus.INDEXED.value
-                and existing.md5_checksum == item.get("md5Checksum")
-            ):
-                indexed_count += 1
-            else:
-                to_process.append(item)
-
+        existing_by_id, to_process, indexed_count = _diff_folder_items(db, config, items)
         config.indexed_images = indexed_count
         db.commit()
 
-        batch_pending_commit = 0
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            futures = [
-                pool.submit(
-                    _process_drive_item_worker,
-                    item,
-                    settings.max_image_size_bytes,
-                    access_token,
-                    settings.face_extraction_enabled,
-                )
-                for item in to_process
-            ]
-            for fut in as_completed(futures):
-                res = fut.result()
-                item = res["item"]
-                file_id = item["id"]
-                existing = existing_by_id.get(file_id)
-                if existing is None:
-                    existing = DriveImage(
-                        folder_config_id=config.id,
-                        drive_file_id=file_id,
-                        name=item["name"],
-                        mime_type=item["mimeType"],
-                        md5_checksum=item.get("md5Checksum"),
-                        size_bytes=int(item["size"]) if item.get("size") else None,
-                        drive_source=DriveSource.MY_DRIVE.value,
-                        indexing_status=IndexingStatus.PENDING.value,
-                    )
-                    db.add(existing)
-                    db.flush()
-                    existing_by_id[file_id] = existing
-
-                if not res["ok"]:
-                    existing.indexing_status = IndexingStatus.FAILED.value
-                    existing.indexing_error = res["error"]
-                else:
-                    existing.local_sha256 = res["sha256"]
-                    existing.validated_size_bytes = res["size_bytes"]
-                    existing.indexing_status = IndexingStatus.INDEXED.value
-                    existing.indexing_error = None
-                    existing.last_indexed_at = datetime.now(timezone.utc)
-                    faces = res["faces"]
-                    if settings.face_extraction_enabled:
-                        db.execute(
-                            delete(FaceEmbedding).where(FaceEmbedding.drive_image_id == existing.id)
-                        )
-                        for face in faces:
-                            db.add(
-                                FaceEmbedding(
-                                    folder_config_id=config.id,
-                                    drive_image_id=existing.id,
-                                    bbox_x=face.bbox_x,
-                                    bbox_y=face.bbox_y,
-                                    bbox_w=face.bbox_w,
-                                    bbox_h=face.bbox_h,
-                                    confidence=face.confidence,
-                                    blur_score=face.blur_score,
-                                    quality_passed=face.quality_passed,
-                                    quality_reason=face.quality_reason,
-                                    orientation_deg=face.orientation_deg,
-                                    model_name=face.model_name,
-                                    embedding=face.embedding,
-                                )
-                            )
-                        existing.face_count = len(faces)
-                        existing.face_scan_status = "scanned" if faces else "no_faces"
-                    indexed_count += 1
-
-                batch_pending_commit += 1
-                if batch_pending_commit >= 10:
-                    config.indexed_images = indexed_count
-                    db.commit()
-                    batch_pending_commit = 0
+        indexed_count = _index_drive_items(
+            db=db,
+            config=config,
+            items=to_process,
+            existing_by_id=existing_by_id,
+            access_token=access_token,
+            initial_indexed_count=indexed_count,
+            extract_faces=settings.face_extraction_enabled,
+            max_image_size_bytes=settings.max_image_size_bytes,
+        )
 
         config.indexed_images = indexed_count
         config.status = "ready"

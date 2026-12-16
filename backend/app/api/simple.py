@@ -232,6 +232,82 @@ def get_admin_selfie_content(selfie_id: int, db: Session = Depends(get_db)):
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selfie image data missing")
 
 
+def _auto_sync_before_search(
+    db: Session,
+    cfg: SharedFolderConfig,
+    access_token: str | None = None,
+) -> SharedFolderConfig:
+    """Best-effort incremental Drive sync before running a selfie search so new uploads appear."""
+    try:
+        updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
+            db=db,
+            config=cfg,
+            access_token=access_token,
+            max_inline=15,
+            min_interval_seconds=10.0,
+        )
+        if needs_bg and all_items:
+            threading.Thread(
+                target=_run_background_folder_index,
+                args=(updated_cfg.share_url, access_token, all_items),
+                daemon=True,
+            ).start()
+        return updated_cfg
+    except Exception:
+        return cfg
+
+
+@router.post(
+    "/admin/drive-link/refresh",
+    response_model=DriveShareLinkResponse,
+    dependencies=[Depends(verify_csrf_origin), Depends(rate_limit("admin_link", 15, 60))],
+)
+def refresh_admin_drive_link(
+    connection: GoogleConnection | None = Depends(get_optional_connection),
+    db: Session = Depends(get_db),
+) -> DriveShareLinkResponse:
+    """Admin endpoint: re-scan connected Drive folder and index newly added or modified images."""
+    cfg = _get_active_folder(db)
+    if cfg is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No Google Drive share link is connected yet.",
+        )
+
+    access_token = _get_optional_access_token(connection)
+    try:
+        updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
+            db=db,
+            config=cfg,
+            access_token=access_token,
+            max_inline=15,
+            min_interval_seconds=0.0,
+        )
+        if needs_bg and all_items:
+            threading.Thread(
+                target=_run_background_folder_index,
+                args=(updated_cfg.share_url, access_token, all_items),
+                daemon=True,
+            ).start()
+        return DriveShareLinkResponse(
+            connected=updated_cfg.status == "ready",
+            folder_id=updated_cfg.folder_id,
+            share_url=updated_cfg.share_url,
+            status=updated_cfg.status,
+            total_images=updated_cfg.total_images,
+            indexed_images=updated_cfg.indexed_images,
+            last_error=updated_cfg.last_error,
+        )
+    except DriveAPIError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database error while refreshing Drive folder: {exc.__class__.__name__}",
+        )
+
+
 @router.delete("/admin/selfies/{selfie_id}", dependencies=[Depends(verify_csrf_origin)])
 def delete_admin_selfie(selfie_id: int, db: Session = Depends(get_db)) -> dict[str, int | bool]:
     """Delete a selfie from Supabase Storage (if present) and the selfie_uploads DB table."""
@@ -347,6 +423,82 @@ def connect_admin_drive_link(
         )
 
 
+def _auto_sync_before_search(
+    db: Session,
+    cfg: SharedFolderConfig,
+    access_token: str | None = None,
+) -> SharedFolderConfig:
+    """Best-effort incremental Drive sync before running a selfie search so new uploads appear."""
+    try:
+        updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
+            db=db,
+            config=cfg,
+            access_token=access_token,
+            max_inline=15,
+            min_interval_seconds=10.0,
+        )
+        if needs_bg and all_items:
+            threading.Thread(
+                target=_run_background_folder_index,
+                args=(updated_cfg.share_url, access_token, all_items),
+                daemon=True,
+            ).start()
+        return updated_cfg
+    except Exception:
+        return cfg
+
+
+@router.post(
+    "/admin/drive-link/refresh",
+    response_model=DriveShareLinkResponse,
+    dependencies=[Depends(verify_csrf_origin), Depends(rate_limit("admin_link", 15, 60))],
+)
+def refresh_admin_drive_link(
+    connection: GoogleConnection | None = Depends(get_optional_connection),
+    db: Session = Depends(get_db),
+) -> DriveShareLinkResponse:
+    """Admin endpoint: re-scan connected Drive folder and index newly added or modified images."""
+    cfg = _get_active_folder(db)
+    if cfg is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No Google Drive share link is connected yet.",
+        )
+
+    access_token = _get_optional_access_token(connection)
+    try:
+        updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
+            db=db,
+            config=cfg,
+            access_token=access_token,
+            max_inline=15,
+            min_interval_seconds=0.0,
+        )
+        if needs_bg and all_items:
+            threading.Thread(
+                target=_run_background_folder_index,
+                args=(updated_cfg.share_url, access_token, all_items),
+                daemon=True,
+            ).start()
+        return DriveShareLinkResponse(
+            connected=updated_cfg.status == "ready",
+            folder_id=updated_cfg.folder_id,
+            share_url=updated_cfg.share_url,
+            status=updated_cfg.status,
+            total_images=updated_cfg.total_images,
+            indexed_images=updated_cfg.indexed_images,
+            last_error=updated_cfg.last_error,
+        )
+    except DriveAPIError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database error while refreshing Drive folder: {exc.__class__.__name__}",
+        )
+
+
 @router.delete(
     "/admin/drive-link",
     response_model=DriveShareLinkResponse,
@@ -372,6 +524,7 @@ def delete_admin_drive_link(db: Session = Depends(get_db)) -> DriveShareLinkResp
 )
 async def public_selfie_search(
     file: UploadFile = File(...),
+    connection: GoogleConnection | None = Depends(get_optional_connection),
     db: Session = Depends(get_db),
 ):
     """User endpoint: store selfie in Supabase, match against connected Drive folder, return photos."""
@@ -455,6 +608,7 @@ async def public_selfie_search(
                 "results": [],
             }
 
+        cfg = _auto_sync_before_search(db, cfg, access_token=_get_optional_access_token(connection))
         results = search_folder_faces(
             db=db,
             folder_config_id=cfg.id,
@@ -484,6 +638,7 @@ async def public_selfie_search(
 @router.post("/public/selfie-search/select", dependencies=[Depends(verify_csrf_origin)])
 def public_selfie_select(
     payload: PublicSelectFaceRequest,
+    connection: GoogleConnection | None = Depends(get_optional_connection),
     db: Session = Depends(get_db),
 ):
     """Complete multi-face selfie search for the connected Google Drive folder."""
@@ -495,6 +650,7 @@ def public_selfie_select(
     if pending is None or not (0 <= payload.face_index < len(pending.faces)):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selection expired.")
 
+    cfg = _auto_sync_before_search(db, cfg, access_token=_get_optional_access_token(connection))
     chosen = pending.faces[payload.face_index]
     results = search_folder_faces(
         db=db,
