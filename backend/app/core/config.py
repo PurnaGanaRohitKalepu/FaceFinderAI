@@ -72,6 +72,10 @@ class Settings(BaseSettings):
     selfie_retention_seconds: int = 0  # 0 = immediate deletion after processing
     selfie_selection_ttl_seconds: int = 300
 
+    # Admin Authentication (seeded into admin_users only when no admin exists yet)
+    default_admin_email: str = "admin@facefinder.local"
+    default_admin_password: str = "Admin@12345"
+
     model_config = SettingsConfigDict(
         env_file=(str(_ROOT_ENV), str(_BACKEND_ENV), ".env"),
         env_file_encoding="utf-8",

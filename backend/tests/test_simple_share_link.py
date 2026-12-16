@@ -46,6 +46,7 @@ def db_session(monkeypatch):
     try:
         yield session
     finally:
+        client.cookies.clear()
         app.dependency_overrides.clear()
         session.close()
         Base.metadata.drop_all(bind=engine)
@@ -61,6 +62,15 @@ def _make_jpeg_bytes() -> bytes:
     ok, buf = cv2.imencode(".jpg", img)
     assert ok
     return buf.tobytes()
+
+
+def _login_default_admin() -> None:
+    res = client.post(
+        "/api/v1/admin/auth/login",
+        json={"email": "admin@facefinder.local", "password": "Admin@12345"},
+    )
+    assert res.status_code == 200
+    assert res.json()["authenticated"] is True
 
 
 def test_extract_folder_id() -> None:
@@ -130,7 +140,8 @@ def test_admin_drive_link_and_user_selfie_search_with_supabase_storage(
 
     monkeypatch.setattr(sf_service, "extract_faces_and_embeddings", fake_extract)
 
-    # Admin pastes Google Drive share link
+    # Admin logs in and pastes Google Drive share link
+    _login_default_admin()
     admin_res = client.post(
         "/api/v1/admin/drive-link",
         json={"share_url": "https://drive.google.com/drive/folders/1WeddingFolderXYZ?usp=sharing"},
@@ -515,6 +526,7 @@ def test_search_folder_faces_anchor_expansion_and_variants(db_session) -> None:
 
 
 def test_csrf_blocks_evil_origin_and_allows_dev_lan(db_session) -> None:
+    _login_default_admin()
     evil_res = client.delete(
         "/api/v1/admin/drive-link",
         headers={"Origin": "https://evil.example.com"},
@@ -566,7 +578,8 @@ def test_refresh_and_auto_sync_picks_up_new_drive_images(db_session, monkeypatch
     monkeypatch.setattr(sf_service, "extract_faces_and_embeddings", fake_extract)
     monkeypatch.setattr("app.api.simple.extract_faces_and_embeddings", fake_extract)
 
-    # 1. Initial connect indexes img-1
+    # 1. Admin logs in & initial connect indexes img-1
+    _login_default_admin()
     r1 = client.post(
         "/api/v1/admin/drive-link",
         json={"share_url": "https://drive.google.com/drive/folders/1SyncFolderTest"},
@@ -602,3 +615,59 @@ def test_refresh_and_auto_sync_picks_up_new_drive_images(db_session, monkeypatch
     assert body["indexed_images"] == 3
     names = {item["image_name"] for item in body["results"]}
     assert names == {"initial.jpg", "added_by_admin_refresh.jpg", "new_upload_on_selfie.jpg"}
+
+
+def test_admin_login_default_and_update_credentials(db_session) -> None:
+    # Unauthenticated admin requests are blocked
+    unauth = client.get("/api/v1/admin/drive-link")
+    assert unauth.status_code == 401
+
+    # Checking /me seeds default admin when table is empty
+    me0 = client.get("/api/v1/admin/auth/me")
+    assert me0.status_code == 200
+    assert me0.json() == {"authenticated": False, "email": None}
+
+    # Wrong password rejected
+    bad = client.post(
+        "/api/v1/admin/auth/login",
+        json={"email": "admin@facefinder.local", "password": "wrong-password"},
+    )
+    assert bad.status_code == 401
+
+    # Default email + password succeeds and unlocks admin routes
+    good = client.post(
+        "/api/v1/admin/auth/login",
+        json={"email": "admin@facefinder.local", "password": "Admin@12345"},
+    )
+    assert good.status_code == 200
+    assert good.json() == {"authenticated": True, "email": "admin@facefinder.local"}
+    assert client.get("/api/v1/admin/drive-link").status_code == 200
+
+    # Update email + password in database
+    upd = client.put(
+        "/api/v1/admin/auth/credentials",
+        json={
+            "current_password": "Admin@12345",
+            "new_email": "owner@wedding.com",
+            "new_password": "NewPassword@2026",
+        },
+    )
+    assert upd.status_code == 200
+    assert upd.json() == {"authenticated": True, "email": "owner@wedding.com"}
+
+    # Sign out -> old credentials fail, new DB credentials succeed
+    client.post("/api/v1/admin/auth/logout")
+    assert client.get("/api/v1/admin/drive-link").status_code == 401
+    assert (
+        client.post(
+            "/api/v1/admin/auth/login",
+            json={"email": "admin@facefinder.local", "password": "Admin@12345"},
+        ).status_code
+        == 401
+    )
+    ok_new = client.post(
+        "/api/v1/admin/auth/login",
+        json={"email": "owner@wedding.com", "password": "NewPassword@2026"},
+    )
+    assert ok_new.status_code == 200
+    assert ok_new.json() == {"authenticated": True, "email": "owner@wedding.com"}

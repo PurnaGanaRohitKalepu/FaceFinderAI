@@ -10,16 +10,32 @@ import {
   fetchAdminDriveImages,
   fetchAdminDriveLink,
   fetchAdminSelfies,
+  fetchAdminSession,
   getAdminSelfieImageUrl,
   getPublicImageDownloadUrl,
   getPublicImagePreviewUrl,
+  loginAdmin,
+  logoutAdmin,
   refreshAdminDriveLink,
+  updateAdminCredentials,
   type AdminDriveImageItem,
   type AdminDriveLinkStatus,
   type AdminSelfieItem,
 } from "@/lib/api";
 
 export default function AdminPage() {
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [adminEmail, setAdminEmail] = useState("");
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loggingIn, setLoggingIn] = useState(false);
+
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newEmail, setNewEmail] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [savingCreds, setSavingCreds] = useState(false);
+
   const [shareUrl, setShareUrl] = useState("");
   const [status, setStatus] = useState<AdminDriveLinkStatus | null>(null);
   const [images, setImages] = useState<AdminDriveImageItem[]>([]);
@@ -55,8 +71,9 @@ export default function AdminPage() {
     }
   }, []);
 
-  useEffect(() => {
-    void Promise.all([
+  const loadAdminData = useCallback(async () => {
+    setLoading(true);
+    await Promise.all([
       fetchAdminDriveLink()
         .then((res) => {
           setStatus(res);
@@ -73,6 +90,82 @@ export default function AdminPage() {
       loadSelfies(),
     ]).finally(() => setLoading(false));
   }, [loadImages, loadSelfies]);
+
+  useEffect(() => {
+    fetchAdminSession()
+      .then((res) => {
+        if (res.authenticated && res.email) {
+          setAuthenticated(true);
+          setAdminEmail(res.email);
+          setNewEmail(res.email);
+          void loadAdminData();
+        } else {
+          setLoading(false);
+        }
+      })
+      .catch((e) => {
+        setErr(
+          e instanceof Error
+            ? `Cannot reach backend API: ${e.message}`
+            : "Cannot reach backend API."
+        );
+        setLoading(false);
+      })
+      .finally(() => setAuthChecked(true));
+  }, [loadAdminData]);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoggingIn(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const res = await loginAdmin(loginEmail.trim(), loginPassword);
+      setAuthenticated(true);
+      setAdminEmail(res.email || loginEmail.trim());
+      setNewEmail(res.email || loginEmail.trim());
+      setLoginPassword("");
+      await loadAdminData();
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : "Invalid email or password.");
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await logoutAdmin().catch(() => {});
+    setAuthenticated(false);
+    setAdminEmail("");
+    setStatus(null);
+    setImages([]);
+    setSelfies([]);
+    setMsg(null);
+    setErr(null);
+  };
+
+  const handleUpdateCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingCreds(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const res = await updateAdminCredentials(
+        currentPassword,
+        newEmail.trim(),
+        newPassword.trim() || undefined
+      );
+      setAdminEmail(res.email || newEmail.trim());
+      setNewEmail(res.email || newEmail.trim());
+      setCurrentPassword("");
+      setNewPassword("");
+      setMsg("Admin email & password updated in database.");
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : "Failed to update admin credentials.");
+    } finally {
+      setSavingCreds(false);
+    }
+  };
 
   useEffect(() => {
     if (status?.status !== "indexing") return;
@@ -189,6 +282,94 @@ export default function AdminPage() {
     }
   };
 
+  if (!authChecked) {
+    return (
+      <div className="mx-auto max-w-md py-12">
+        <SkeletonCard />
+      </div>
+    );
+  }
+
+  if (!authenticated) {
+    return (
+      <div className="mx-auto max-w-md space-y-6 py-12">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-zinc-50">
+              Admin Login
+            </h1>
+            <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
+              Sign in with your admin email and password.
+            </p>
+          </div>
+          <Link
+            href="/"
+            className="shrink-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            User Page
+          </Link>
+        </div>
+
+        {err ? (
+          <div className="break-words rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200">
+            {err}
+          </div>
+        ) : null}
+
+        <form
+          onSubmit={(e) => void handleLogin(e)}
+          className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
+        >
+          <div>
+            <label
+              htmlFor="admin-login-email"
+              className="block text-sm font-medium text-slate-900 dark:text-zinc-100"
+            >
+              Email
+            </label>
+            <input
+              id="admin-login-email"
+              type="email"
+              required
+              autoComplete="username"
+              placeholder="admin@facefinder.local"
+              value={loginEmail}
+              onChange={(e) => setLoginEmail(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:focus:border-zinc-400"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="admin-login-password"
+              className="block text-sm font-medium text-slate-900 dark:text-zinc-100"
+            >
+              Password
+            </label>
+            <input
+              id="admin-login-password"
+              type="password"
+              required
+              autoComplete="current-password"
+              placeholder="Enter password"
+              value={loginPassword}
+              onChange={(e) => setLoginPassword(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:focus:border-zinc-400"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={loggingIn || !loginEmail.trim() || !loginPassword}
+            className="w-full cursor-pointer rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+          >
+            {loggingIn ? "Signing in..." : "Sign In"}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="mx-auto max-w-5xl space-y-6 py-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -197,16 +378,25 @@ export default function AdminPage() {
             Admin — Connect Google Drive Link
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
-            Paste your Google Drive folder share link below. Users on the landing page will
-            search only the images inside this folder using their selfie.
+            Signed in as <strong className="text-slate-900 dark:text-zinc-100">{adminEmail}</strong>.
+            Paste your Google Drive folder share link below.
           </p>
         </div>
-        <Link
-          href="/"
-          className="shrink-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-        >
-          Open User Page
-        </Link>
+        <div className="flex shrink-0 items-center gap-2">
+          <Link
+            href="/"
+            className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            Open User Page
+          </Link>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            Sign Out
+          </button>
+        </div>
       </div>
 
       {msg ? (
@@ -458,6 +648,83 @@ export default function AdminPage() {
             ) : null}
           </>
         )}
+      </section>
+
+      <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+        <div>
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-zinc-100">
+            Admin Account Settings
+          </h2>
+          <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
+            Update the admin email and password stored in the database.
+          </p>
+        </div>
+
+        <form onSubmit={(e) => void handleUpdateCredentials(e)} className="grid gap-4 sm:grid-cols-3">
+          <div>
+            <label
+              htmlFor="admin-current-password"
+              className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
+            >
+              Current Password
+            </label>
+            <input
+              id="admin-current-password"
+              type="password"
+              required
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="admin-new-email"
+              className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
+            >
+              Email
+            </label>
+            <input
+              id="admin-new-email"
+              type="email"
+              required
+              value={newEmail}
+              onChange={(e) => setNewEmail(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="admin-new-password"
+              className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
+            >
+              New Password (optional, min 6 chars)
+            </label>
+            <input
+              id="admin-new-password"
+              type="password"
+              minLength={6}
+              autoComplete="new-password"
+              placeholder="Leave blank to keep current"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            />
+          </div>
+
+          <div className="sm:col-span-3">
+            <button
+              type="submit"
+              disabled={savingCreds || !currentPassword || !newEmail.trim()}
+              className="cursor-pointer rounded-lg bg-slate-900 px-5 py-2 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+            >
+              {savingCreds ? "Saving..." : "Save Email & Password"}
+            </button>
+          </div>
+        </form>
       </section>
     </div>
   );

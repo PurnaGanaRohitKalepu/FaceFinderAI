@@ -23,11 +23,13 @@ async def lifespan(_app: FastAPI):
     try:
         import threading
         from sqlalchemy import select
+        from app.core.auth import ensure_default_admin
         from app.db.session import SessionLocal
         from app.models.google_drive import SharedFolderConfig
         from app.services.shared_folder import sync_and_index_shared_folder
 
         with SessionLocal() as db:
+            ensure_default_admin(db)
             cfg = db.execute(
                 select(SharedFolderConfig)
                 .where(SharedFolderConfig.status == "indexing")

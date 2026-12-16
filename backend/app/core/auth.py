@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import secrets
 import time
 from urllib.parse import urlparse
 
@@ -12,10 +13,12 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.session import get_db
-from app.models.google_drive import ConnectionStatus, GoogleConnection
+from app.models.google_drive import AdminUser, ConnectionStatus, GoogleConnection
 
 SESSION_COOKIE_NAME = "facefinder_session"
+ADMIN_SESSION_COOKIE_NAME = "facefinder_admin_session"
 SESSION_TTL_SECONDS = 7 * 24 * 3600  # 7 days
+_PBKDF2_ITERATIONS = 200_000
 
 
 def _get_signing_key() -> bytes:
@@ -87,6 +90,97 @@ def get_current_connection(
             detail="Authentication required. Please connect your Google Drive account.",
         )
     return conn
+
+
+def hash_password(password: str) -> str:
+    """Hash a password with a per-user random salt using PBKDF2-HMAC-SHA256."""
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("ascii"),
+        _PBKDF2_ITERATIONS,
+    )
+    return f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    """Verify a plaintext password against a stored PBKDF2-HMAC-SHA256 hash."""
+    try:
+        scheme, iter_str, salt, expected_hex = stored_hash.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        iterations = int(iter_str)
+    except ValueError:
+        return False
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("ascii"),
+        iterations,
+    )
+    return hmac.compare_digest(dk.hex(), expected_hex)
+
+
+def ensure_default_admin(db: Session) -> AdminUser:
+    """Ensure an admin account exists in the database, seeding defaults if empty."""
+    existing = db.execute(select(AdminUser).order_by(AdminUser.id.asc()).limit(1)).scalar_one_or_none()
+    if existing is not None:
+        return existing
+
+    settings = get_settings()
+    admin = AdminUser(
+        email=settings.default_admin_email.strip().lower(),
+        password_hash=hash_password(settings.default_admin_password),
+    )
+    db.add(admin)
+    db.commit()
+    db.refresh(admin)
+    return admin
+
+
+def create_admin_session_token(admin_id: int, email: str) -> str:
+    """Create an HMAC-SHA256 signed admin session token."""
+    payload = {
+        "aid": admin_id,
+        "email": email,
+        "exp": int(time.time()) + SESSION_TTL_SECONDS,
+    }
+    encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode(
+        "ascii"
+    )
+    sig = hmac.new(_get_signing_key(), encoded.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{encoded}.{sig}"
+
+
+def get_optional_admin(
+    db: Session = Depends(get_db),
+    admin_token: str | None = Cookie(default=None, alias=ADMIN_SESSION_COOKIE_NAME),
+) -> AdminUser | None:
+    """Resolve the signed-in AdminUser from the HttpOnly admin session cookie."""
+    if not admin_token:
+        return None
+    payload = verify_session_token(admin_token)
+    if not payload or "aid" not in payload or "email" not in payload:
+        return None
+    return db.execute(
+        select(AdminUser).where(
+            AdminUser.id == payload.get("aid"),
+            AdminUser.email == payload.get("email"),
+        )
+    ).scalar_one_or_none()
+
+
+def require_admin_session(
+    admin: AdminUser | None = Depends(get_optional_admin),
+) -> AdminUser:
+    """Require an authenticated AdminUser session."""
+    if admin is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin login required.",
+        )
+    return admin
 
 
 def _is_dev_lan_origin(origin: str) -> bool:

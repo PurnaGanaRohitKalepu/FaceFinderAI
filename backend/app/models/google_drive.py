@@ -267,3 +267,17 @@ class IndexingJob(Base):
     )
 
     connection: Mapped["GoogleConnection"] = relationship(back_populates="indexing_jobs")
+
+
+class AdminUser(Base):
+    """Database-backed admin credentials for managing Drive links and selfies."""
+
+    __tablename__ = "admin_users"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )

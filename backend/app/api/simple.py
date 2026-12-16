@@ -11,12 +11,24 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.auth import get_optional_connection, verify_csrf_origin
+from app.core.auth import (
+    ADMIN_SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    create_admin_session_token,
+    ensure_default_admin,
+    get_optional_admin,
+    get_optional_connection,
+    hash_password,
+    require_admin_session,
+    verify_csrf_origin,
+    verify_password,
+)
 from app.core.config import get_settings
 from app.core.rate_limit import rate_limit
 from app.core.security import decrypt_token
 from app.db.session import SessionLocal, get_db
 from app.models.google_drive import (
+    AdminUser,
     DriveImage,
     GoogleConnection,
     SelfieUpload,
@@ -64,6 +76,159 @@ class PublicSelectFaceRequest(BaseModel):
     face_index: int
 
 
+class AdminLoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class AdminCredentialsUpdateRequest(BaseModel):
+    current_password: str
+    new_email: str
+    new_password: str | None = None
+
+
+class AdminSessionResponse(BaseModel):
+    authenticated: bool
+    email: str | None = None
+
+
+def _set_admin_cookie(response: Response, admin: AdminUser) -> None:
+    settings = get_settings()
+    is_prod = settings.app_env == "production"
+    token = create_admin_session_token(admin.id, admin.email)
+    response.set_cookie(
+        key=ADMIN_SESSION_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="none" if is_prod else "lax",
+        secure=is_prod,
+        path="/",
+    )
+
+
+def _clear_admin_cookie(response: Response) -> None:
+    settings = get_settings()
+    is_prod = settings.app_env == "production"
+    response.delete_cookie(
+        key=ADMIN_SESSION_COOKIE_NAME,
+        httponly=True,
+        samesite="none" if is_prod else "lax",
+        secure=is_prod,
+        path="/",
+    )
+
+
+@router.get("/admin/auth/me", response_model=AdminSessionResponse)
+def admin_auth_me(
+    admin: AdminUser | None = Depends(get_optional_admin),
+    db: Session = Depends(get_db),
+) -> AdminSessionResponse:
+    """Return current admin session status (and seed default admin in DB if none exists)."""
+    try:
+        ensure_default_admin(db)
+    except SQLAlchemyError:
+        pass
+    if admin is None:
+        return AdminSessionResponse(authenticated=False, email=None)
+    return AdminSessionResponse(authenticated=True, email=admin.email)
+
+
+@router.post(
+    "/admin/auth/login",
+    response_model=AdminSessionResponse,
+    dependencies=[Depends(verify_csrf_origin), Depends(rate_limit("admin_login", 15, 60))],
+)
+def admin_auth_login(
+    payload: AdminLoginRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> AdminSessionResponse:
+    """Authenticate admin using email + password stored in database."""
+    try:
+        ensure_default_admin(db)
+        normalized_email = payload.email.strip().lower()
+        admin = db.execute(
+            select(AdminUser).where(AdminUser.email == normalized_email)
+        ).scalar_one_or_none()
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database error during login: {exc.__class__.__name__}",
+        )
+
+    if admin is None or not verify_password(payload.password, admin.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+        )
+
+    _set_admin_cookie(response, admin)
+    return AdminSessionResponse(authenticated=True, email=admin.email)
+
+
+@router.post(
+    "/admin/auth/logout",
+    response_model=AdminSessionResponse,
+    dependencies=[Depends(verify_csrf_origin)],
+)
+def admin_auth_logout(response: Response) -> AdminSessionResponse:
+    """Clear the admin session cookie."""
+    _clear_admin_cookie(response)
+    return AdminSessionResponse(authenticated=False, email=None)
+
+
+@router.put(
+    "/admin/auth/credentials",
+    response_model=AdminSessionResponse,
+    dependencies=[Depends(verify_csrf_origin)],
+)
+def admin_update_credentials(
+    payload: AdminCredentialsUpdateRequest,
+    response: Response,
+    admin: AdminUser = Depends(require_admin_session),
+    db: Session = Depends(get_db),
+) -> AdminSessionResponse:
+    """Update the admin email and/or password in PostgreSQL."""
+    if not verify_password(payload.current_password, admin.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Current password is incorrect.",
+        )
+
+    new_email = payload.new_email.strip().lower()
+    if "@" not in new_email or len(new_email) < 5 or len(new_email) > 320:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please enter a valid email address.",
+        )
+
+    new_password = (payload.new_password or "").strip()
+    if new_password and len(new_password) < 6:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="New password must be at least 6 characters.",
+        )
+
+    conflict = db.execute(
+        select(AdminUser).where(AdminUser.email == new_email, AdminUser.id != admin.id)
+    ).scalar_one_or_none()
+    if conflict is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another admin user already uses that email.",
+        )
+
+    admin.email = new_email
+    if new_password:
+        admin.password_hash = hash_password(new_password)
+    db.commit()
+    db.refresh(admin)
+
+    _set_admin_cookie(response, admin)
+    return AdminSessionResponse(authenticated=True, email=admin.email)
+
+
 def _get_active_folder(db: Session) -> SharedFolderConfig | None:
     return db.execute(
         select(SharedFolderConfig).order_by(SharedFolderConfig.id.desc()).limit(1)
@@ -81,7 +246,10 @@ def _get_optional_access_token(connection: GoogleConnection | None) -> str | Non
 
 
 @router.get("/admin/drive-link", response_model=DriveShareLinkResponse)
-def get_admin_drive_link(db: Session = Depends(get_db)) -> DriveShareLinkResponse:
+def get_admin_drive_link(
+    _admin: AdminUser = Depends(require_admin_session),
+    db: Session = Depends(get_db),
+) -> DriveShareLinkResponse:
     """Return the currently connected Google Drive share link status."""
     try:
         cfg = _get_active_folder(db)
@@ -108,6 +276,7 @@ def get_admin_drive_link(db: Session = Depends(get_db)) -> DriveShareLinkRespons
 def get_admin_drive_images(
     limit: int = Query(default=48, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    _admin: AdminUser = Depends(require_admin_session),
     db: Session = Depends(get_db),
 ):
     """Return images stored from the currently connected Google Drive share link."""
@@ -165,6 +334,7 @@ def get_admin_drive_images(
 def get_admin_selfies(
     limit: int = Query(default=48, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    _admin: AdminUser = Depends(require_admin_session),
     db: Session = Depends(get_db),
 ):
     """Return user selfie images stored in Supabase."""
@@ -203,7 +373,11 @@ def get_admin_selfies(
 
 
 @router.get("/admin/selfies/{selfie_id}/content")
-def get_admin_selfie_content(selfie_id: int, db: Session = Depends(get_db)):
+def get_admin_selfie_content(
+    selfie_id: int,
+    _admin: AdminUser = Depends(require_admin_session),
+    db: Session = Depends(get_db),
+):
     """Stream or serve a stored selfie image from Supabase Storage or PostgreSQL."""
     selfie = db.execute(
         select(SelfieUpload).where(SelfieUpload.id == selfie_id)
@@ -233,7 +407,11 @@ def get_admin_selfie_content(selfie_id: int, db: Session = Depends(get_db)):
 
 
 @router.delete("/admin/selfies/{selfie_id}", dependencies=[Depends(verify_csrf_origin)])
-def delete_admin_selfie(selfie_id: int, db: Session = Depends(get_db)) -> dict[str, int | bool]:
+def delete_admin_selfie(
+    selfie_id: int,
+    _admin: AdminUser = Depends(require_admin_session),
+    db: Session = Depends(get_db),
+) -> dict[str, int | bool]:
     """Delete a selfie from Supabase Storage (if present) and the selfie_uploads DB table."""
     selfie = db.execute(
         select(SelfieUpload).where(SelfieUpload.id == selfie_id)
@@ -272,6 +450,7 @@ def _run_background_folder_index(
 )
 def connect_admin_drive_link(
     payload: DriveShareLinkRequest,
+    _admin: AdminUser = Depends(require_admin_session),
     connection: GoogleConnection | None = Depends(get_optional_connection),
     db: Session = Depends(get_db),
 ) -> DriveShareLinkResponse:
@@ -429,6 +608,7 @@ def _auto_sync_before_search(
     dependencies=[Depends(verify_csrf_origin), Depends(rate_limit("admin_link", 15, 60))],
 )
 def refresh_admin_drive_link(
+    _admin: AdminUser = Depends(require_admin_session),
     connection: GoogleConnection | None = Depends(get_optional_connection),
     db: Session = Depends(get_db),
 ) -> DriveShareLinkResponse:
@@ -512,7 +692,10 @@ def refresh_admin_drive_link(
     response_model=DriveShareLinkResponse,
     dependencies=[Depends(verify_csrf_origin)],
 )
-def delete_admin_drive_link(db: Session = Depends(get_db)) -> DriveShareLinkResponse:
+def delete_admin_drive_link(
+    _admin: AdminUser = Depends(require_admin_session),
+    db: Session = Depends(get_db),
+) -> DriveShareLinkResponse:
     """Delete the stored Google Drive share link and its indexed folder metadata."""
     try:
         db.execute(delete(SharedFolderConfig))

@@ -422,6 +422,60 @@ export async function purgeFaceEmbeddings(): Promise<{ deleted: number }> {
   return (await res.json()) as { deleted: number };
 }
 
+export interface AdminSessionStatus {
+  authenticated: boolean;
+  email?: string | null;
+}
+
+export async function fetchAdminSession(): Promise<AdminSessionStatus> {
+  const res = await apiFetch("/api/v1/admin/auth/me", { method: "GET" });
+  if (!res.ok) {
+    throw new Error(`Failed to check admin session (${res.status})`);
+  }
+  return (await res.json()) as AdminSessionStatus;
+}
+
+export async function loginAdmin(
+  email: string,
+  password: string
+): Promise<AdminSessionStatus> {
+  const res = await apiFetch("/api/v1/admin/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { detail?: string };
+    throw new Error(body.detail || `Login failed (${res.status})`);
+  }
+  return (await res.json()) as AdminSessionStatus;
+}
+
+export async function logoutAdmin(): Promise<void> {
+  await apiFetch("/api/v1/admin/auth/logout", { method: "POST" });
+}
+
+export async function updateAdminCredentials(
+  currentPassword: string,
+  newEmail: string,
+  newPassword?: string
+): Promise<AdminSessionStatus> {
+  const res = await apiFetch("/api/v1/admin/auth/credentials", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_email: newEmail,
+      new_password: newPassword || null,
+    }),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { detail?: string };
+    throw new Error(body.detail || `Failed to update credentials (${res.status})`);
+  }
+  return (await res.json()) as AdminSessionStatus;
+}
+
 export interface AdminDriveLinkStatus {
   connected: boolean;
   folder_id?: string | null;
