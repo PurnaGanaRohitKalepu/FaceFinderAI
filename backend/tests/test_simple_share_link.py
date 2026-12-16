@@ -625,7 +625,7 @@ def test_admin_login_default_and_update_credentials(db_session) -> None:
     # Checking /me seeds default admin when table is empty
     me0 = client.get("/api/v1/admin/auth/me")
     assert me0.status_code == 200
-    assert me0.json() == {"authenticated": False, "email": None}
+    assert me0.json() == {"authenticated": False, "email": None, "access_token": None}
 
     # Wrong password rejected
     bad = client.post(
@@ -634,16 +634,30 @@ def test_admin_login_default_and_update_credentials(db_session) -> None:
     )
     assert bad.status_code == 401
 
-    # Default email + password succeeds and unlocks admin routes
+    # Default email + password succeeds and returns token + cookie
     good = client.post(
         "/api/v1/admin/auth/login",
         json={"email": "admin@facefinder.local", "password": "Admin@12345"},
     )
     assert good.status_code == 200
-    assert good.json() == {"authenticated": True, "email": "admin@facefinder.local"}
+    good_body = good.json()
+    assert good_body["authenticated"] is True
+    assert good_body["email"] == "admin@facefinder.local"
+    assert good_body["access_token"]
     assert client.get("/api/v1/admin/drive-link").status_code == 200
 
-    # Update email + password in database
+    # Bearer token also works without cookies (for cross-origin Vercel -> Render)
+    client.cookies.clear()
+    assert client.get("/api/v1/admin/drive-link").status_code == 401
+    assert (
+        client.get(
+            "/api/v1/admin/drive-link",
+            headers={"Authorization": f"Bearer {good_body['access_token']}"},
+        ).status_code
+        == 200
+    )
+
+    # Update email + password in database (using Bearer token)
     upd = client.put(
         "/api/v1/admin/auth/credentials",
         json={
@@ -651,12 +665,16 @@ def test_admin_login_default_and_update_credentials(db_session) -> None:
             "new_email": "owner@wedding.com",
             "new_password": "NewPassword@2026",
         },
+        headers={"Authorization": f"Bearer {good_body['access_token']}"},
     )
     assert upd.status_code == 200
-    assert upd.json() == {"authenticated": True, "email": "owner@wedding.com"}
+    assert upd.json()["authenticated"] is True
+    assert upd.json()["email"] == "owner@wedding.com"
+    assert upd.json()["access_token"]
 
     # Sign out -> old credentials fail, new DB credentials succeed
     client.post("/api/v1/admin/auth/logout")
+    client.cookies.clear()
     assert client.get("/api/v1/admin/drive-link").status_code == 401
     assert (
         client.post(
@@ -670,4 +688,5 @@ def test_admin_login_default_and_update_credentials(db_session) -> None:
         json={"email": "owner@wedding.com", "password": "NewPassword@2026"},
     )
     assert ok_new.status_code == 200
-    assert ok_new.json() == {"authenticated": True, "email": "owner@wedding.com"}
+    assert ok_new.json()["authenticated"] is True
+    assert ok_new.json()["email"] == "owner@wedding.com"

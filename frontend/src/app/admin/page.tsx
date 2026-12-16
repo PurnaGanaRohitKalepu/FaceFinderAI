@@ -9,9 +9,9 @@ import {
   deleteAdminSelfie,
   fetchAdminDriveImages,
   fetchAdminDriveLink,
+  fetchAdminSelfieBlobUrl,
   fetchAdminSelfies,
   fetchAdminSession,
-  getAdminSelfieImageUrl,
   getPublicImageDownloadUrl,
   getPublicImagePreviewUrl,
   loginAdmin,
@@ -77,6 +77,34 @@ function PasswordInput({
       </button>
     </div>
   );
+}
+
+function AdminSelfieThumb({ selfieId, alt }: { selfieId: number; alt: string }) {
+  const [src, setSrc] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let objUrl: string | null = null;
+    void fetchAdminSelfieBlobUrl(selfieId)
+      .then((url) => {
+        if (active) {
+          objUrl = url;
+          setSrc(url);
+        } else {
+          URL.revokeObjectURL(url);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [selfieId]);
+
+  if (!src) {
+    return <div className="h-full w-full animate-pulse bg-slate-200 dark:bg-zinc-800" />;
+  }
+  return <img src={src} alt={alt} className="h-full w-full object-cover" />;
 }
 
 export default function AdminPage() {
@@ -596,11 +624,7 @@ export default function AdminPage() {
                 className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
               >
                 <div className="relative aspect-[4/3] bg-slate-100 dark:bg-zinc-950">
-                  <img
-                    src={getAdminSelfieImageUrl(s.id)}
-                    alt={s.filename}
-                    className="h-full w-full object-cover"
-                  />
+                  <AdminSelfieThumb selfieId={s.id} alt={s.filename} />
                   <span className="absolute top-2 right-2 rounded-full bg-black/75 px-2 py-0.5 text-[11px] font-medium text-white">
                     {s.matched_count} match(es)
                   </span>

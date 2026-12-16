@@ -104,9 +104,38 @@ export function getGoogleConnectUrl(): string {
   return `${resolveApiBaseUrl()}/api/v1/auth/google/start`;
 }
 
+const ADMIN_TOKEN_KEY = "facefinder_admin_token";
+
+function getStoredAdminToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.sessionStorage.getItem(ADMIN_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function setStoredAdminToken(token?: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (token) window.sessionStorage.setItem(ADMIN_TOKEN_KEY, token);
+    else window.sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
 function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (path.startsWith("/api/v1/admin")) {
+    const token = getStoredAdminToken();
+    if (token && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+  }
   return fetch(`${resolveApiBaseUrl()}${path}`, {
     ...init,
+    headers,
     credentials: "include",
     cache: "no-store",
   });
@@ -425,6 +454,7 @@ export async function purgeFaceEmbeddings(): Promise<{ deleted: number }> {
 export interface AdminSessionStatus {
   authenticated: boolean;
   email?: string | null;
+  access_token?: string | null;
 }
 
 export async function fetchAdminSession(): Promise<AdminSessionStatus> {
@@ -432,7 +462,11 @@ export async function fetchAdminSession(): Promise<AdminSessionStatus> {
   if (!res.ok) {
     throw new Error(`Failed to check admin session (${res.status})`);
   }
-  return (await res.json()) as AdminSessionStatus;
+  const data = (await res.json()) as AdminSessionStatus;
+  if (!data.authenticated) {
+    setStoredAdminToken(null);
+  }
+  return data;
 }
 
 export async function loginAdmin(
@@ -448,11 +482,17 @@ export async function loginAdmin(
     const body = (await res.json().catch(() => ({}))) as { detail?: string };
     throw new Error(body.detail || `Login failed (${res.status})`);
   }
-  return (await res.json()) as AdminSessionStatus;
+  const data = (await res.json()) as AdminSessionStatus;
+  setStoredAdminToken(data.access_token);
+  return data;
 }
 
 export async function logoutAdmin(): Promise<void> {
-  await apiFetch("/api/v1/admin/auth/logout", { method: "POST" });
+  try {
+    await apiFetch("/api/v1/admin/auth/logout", { method: "POST" });
+  } finally {
+    setStoredAdminToken(null);
+  }
 }
 
 export async function updateAdminCredentials(
@@ -473,7 +513,11 @@ export async function updateAdminCredentials(
     const body = (await res.json().catch(() => ({}))) as { detail?: string };
     throw new Error(body.detail || `Failed to update credentials (${res.status})`);
   }
-  return (await res.json()) as AdminSessionStatus;
+  const data = (await res.json()) as AdminSessionStatus;
+  if (data.access_token) {
+    setStoredAdminToken(data.access_token);
+  }
+  return data;
 }
 
 export interface AdminDriveLinkStatus {
@@ -655,6 +699,15 @@ export async function fetchAdminSelfies(
 
 export function getAdminSelfieImageUrl(selfieId: number): string {
   return `${resolveApiBaseUrl()}/api/v1/admin/selfies/${selfieId}/content`;
+}
+
+export async function fetchAdminSelfieBlobUrl(selfieId: number): Promise<string> {
+  const res = await apiFetch(`/api/v1/admin/selfies/${selfieId}/content`, { method: "GET" });
+  if (!res.ok) {
+    throw new Error(`Failed to load selfie (${res.status})`);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
 }
 
 export async function deleteAdminSelfie(selfieId: number): Promise<void> {

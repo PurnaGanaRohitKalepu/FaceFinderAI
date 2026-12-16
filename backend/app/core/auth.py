@@ -7,7 +7,7 @@ import secrets
 import time
 from urllib.parse import urlparse
 
-from fastapi import Cookie, Depends, HTTPException, Request, status
+from fastapi import Cookie, Depends, Header, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -155,12 +155,19 @@ def create_admin_session_token(admin_id: int, email: str) -> str:
 
 def get_optional_admin(
     db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
     admin_token: str | None = Cookie(default=None, alias=ADMIN_SESSION_COOKIE_NAME),
 ) -> AdminUser | None:
-    """Resolve the signed-in AdminUser from the HttpOnly admin session cookie."""
-    if not admin_token:
+    """Resolve the signed-in AdminUser from Authorization Bearer header or HttpOnly cookie."""
+    raw_token: str | None = None
+    if authorization and authorization.lower().startswith("bearer "):
+        raw_token = authorization.split(" ", 1)[1].strip()
+    elif admin_token:
+        raw_token = admin_token.strip().strip('"')
+
+    if not raw_token:
         return None
-    payload = verify_session_token(admin_token)
+    payload = verify_session_token(raw_token)
     if not payload or "aid" not in payload or "email" not in payload:
         return None
     return db.execute(

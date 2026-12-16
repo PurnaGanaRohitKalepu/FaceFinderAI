@@ -90,9 +90,10 @@ class AdminCredentialsUpdateRequest(BaseModel):
 class AdminSessionResponse(BaseModel):
     authenticated: bool
     email: str | None = None
+    access_token: str | None = None
 
 
-def _set_admin_cookie(response: Response, admin: AdminUser) -> None:
+def _set_admin_cookie(response: Response, admin: AdminUser) -> str:
     settings = get_settings()
     is_prod = settings.app_env == "production"
     token = create_admin_session_token(admin.id, admin.email)
@@ -105,6 +106,7 @@ def _set_admin_cookie(response: Response, admin: AdminUser) -> None:
         secure=is_prod,
         path="/",
     )
+    return token
 
 
 def _clear_admin_cookie(response: Response) -> None:
@@ -163,8 +165,8 @@ def admin_auth_login(
             detail="Invalid email or password.",
         )
 
-    _set_admin_cookie(response, admin)
-    return AdminSessionResponse(authenticated=True, email=admin.email)
+    token = _set_admin_cookie(response, admin)
+    return AdminSessionResponse(authenticated=True, email=admin.email, access_token=token)
 
 
 @router.post(
@@ -225,8 +227,8 @@ def admin_update_credentials(
     db.commit()
     db.refresh(admin)
 
-    _set_admin_cookie(response, admin)
-    return AdminSessionResponse(authenticated=True, email=admin.email)
+    token = _set_admin_cookie(response, admin)
+    return AdminSessionResponse(authenticated=True, email=admin.email, access_token=token)
 
 
 def _get_active_folder(db: Session) -> SharedFolderConfig | None:
