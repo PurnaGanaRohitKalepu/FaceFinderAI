@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, Up
 from fastapi.responses import StreamingResponse
 import httpx
 from pydantic import BaseModel
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -30,6 +30,7 @@ from app.db.session import SessionLocal, get_db
 from app.models.google_drive import (
     AdminUser,
     DriveImage,
+    FaceEmbedding,
     GoogleConnection,
     SelfieUpload,
     SharedFolderConfig,
@@ -61,6 +62,16 @@ class DriveShareLinkRequest(BaseModel):
     share_url: str
 
 
+class DriveShareLinkItem(BaseModel):
+    id: int
+    folder_id: str
+    share_url: str
+    status: str
+    total_images: int = 0
+    indexed_images: int = 0
+    last_error: str | None = None
+
+
 class DriveShareLinkResponse(BaseModel):
     connected: bool
     folder_id: str | None = None
@@ -69,6 +80,7 @@ class DriveShareLinkResponse(BaseModel):
     total_images: int = 0
     indexed_images: int = 0
     last_error: str | None = None
+    links: list[DriveShareLinkItem] = []
 
 
 class PublicSelectFaceRequest(BaseModel):
@@ -231,10 +243,65 @@ def admin_update_credentials(
     return AdminSessionResponse(authenticated=True, email=admin.email, access_token=token)
 
 
-def _get_active_folder(db: Session) -> SharedFolderConfig | None:
+def _get_active_folders(db: Session) -> list[SharedFolderConfig]:
+    return list(
+        db.execute(select(SharedFolderConfig).order_by(SharedFolderConfig.id.asc()))
+        .scalars()
+        .all()
+    )
+
+
+def _get_folder_by_folder_id(db: Session, folder_id: str) -> SharedFolderConfig | None:
     return db.execute(
-        select(SharedFolderConfig).order_by(SharedFolderConfig.id.desc()).limit(1)
+        select(SharedFolderConfig)
+        .where(SharedFolderConfig.folder_id == folder_id)
+        .order_by(SharedFolderConfig.id.desc())
+        .limit(1)
     ).scalar_one_or_none()
+
+
+def _build_drive_links_response(
+    db: Session,
+    primary: SharedFolderConfig | None = None,
+) -> DriveShareLinkResponse:
+    cfgs = _get_active_folders(db)
+    if not cfgs:
+        return DriveShareLinkResponse(connected=False, status="not_configured", links=[])
+
+    focus = primary or cfgs[-1]
+    any_ready = any(c.status == "ready" for c in cfgs)
+    any_indexing = any(c.status == "indexing" for c in cfgs)
+    overall_status = (
+        focus.status
+        if primary is not None
+        else ("indexing" if any_indexing else ("ready" if any_ready else focus.status))
+    )
+    last_err = (
+        focus.last_error
+        if primary is not None
+        else next((c.last_error for c in reversed(cfgs) if c.last_error), None)
+    )
+    return DriveShareLinkResponse(
+        connected=any_ready,
+        folder_id=focus.folder_id,
+        share_url=focus.share_url,
+        status=overall_status,
+        total_images=sum(c.total_images for c in cfgs),
+        indexed_images=sum(c.indexed_images for c in cfgs),
+        last_error=last_err,
+        links=[
+            DriveShareLinkItem(
+                id=c.id,
+                folder_id=c.folder_id,
+                share_url=c.share_url,
+                status=c.status,
+                total_images=c.total_images,
+                indexed_images=c.indexed_images,
+                last_error=c.last_error,
+            )
+            for c in cfgs
+        ],
+    )
 
 
 def _get_optional_access_token(connection: GoogleConnection | None) -> str | None:
@@ -252,46 +319,36 @@ def get_admin_drive_link(
     _admin: AdminUser = Depends(require_admin_session),
     db: Session = Depends(get_db),
 ) -> DriveShareLinkResponse:
-    """Return the currently connected Google Drive share link status."""
+    """Return all connected Google Drive share links and aggregate indexing status."""
     try:
-        cfg = _get_active_folder(db)
+        return _build_drive_links_response(db)
     except SQLAlchemyError as exc:
         return DriveShareLinkResponse(
             connected=False,
             status="error",
             last_error=f"Database error: {exc.__class__.__name__}. Ensure PostgreSQL is running and migrations are applied.",
         )
-    if cfg is None:
-        return DriveShareLinkResponse(connected=False, status="not_configured")
-    return DriveShareLinkResponse(
-        connected=cfg.status == "ready",
-        folder_id=cfg.folder_id,
-        share_url=cfg.share_url,
-        status=cfg.status,
-        total_images=cfg.total_images,
-        indexed_images=cfg.indexed_images,
-        last_error=cfg.last_error,
-    )
 
 
 @router.get("/admin/drive-images")
 def get_admin_drive_images(
     limit: int = Query(default=48, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    link_id: int | None = Query(default=None),
     _admin: AdminUser = Depends(require_admin_session),
     db: Session = Depends(get_db),
 ):
-    """Return images stored from the currently connected Google Drive share link."""
+    """Return images stored across all connected Google Drive share links (or a specific link)."""
     try:
-        cfg = _get_active_folder(db)
-        if cfg is None:
+        cfgs = _get_active_folders(db)
+        if not cfgs:
             return {"total": 0, "items": []}
-        from sqlalchemy import func
+        folder_ids = [link_id] if link_id is not None else [c.id for c in cfgs]
 
         total = (
             db.execute(
                 select(func.count(DriveImage.id)).where(
-                    DriveImage.folder_config_id == cfg.id,
+                    DriveImage.folder_config_id.in_(folder_ids),
                     DriveImage.is_deleted.is_(False),
                 )
             ).scalar()
@@ -301,7 +358,7 @@ def get_admin_drive_images(
             db.execute(
                 select(DriveImage)
                 .where(
-                    DriveImage.folder_config_id == cfg.id,
+                    DriveImage.folder_config_id.in_(folder_ids),
                     DriveImage.is_deleted.is_(False),
                 )
                 .order_by(DriveImage.id.desc())
@@ -316,6 +373,7 @@ def get_admin_drive_images(
             "items": [
                 {
                     "id": r.id,
+                    "folder_config_id": r.folder_config_id,
                     "drive_file_id": r.drive_file_id,
                     "name": r.name,
                     "mime_type": r.mime_type,
@@ -470,16 +528,9 @@ def connect_admin_drive_link(
                 access_token=access_token,
                 prefetched_items=items,
             )
-            return DriveShareLinkResponse(
-                connected=True,
-                folder_id=cfg.folder_id,
-                share_url=cfg.share_url,
-                status=cfg.status,
-                total_images=cfg.total_images,
-                indexed_images=cfg.indexed_images,
-            )
+            return _build_drive_links_response(db, primary=cfg)
 
-        cfg = _get_active_folder(db)
+        cfg = _get_folder_by_folder_id(db, folder_id)
         if cfg is None:
             cfg = SharedFolderConfig(
                 share_url=payload.share_url.strip(),
@@ -491,10 +542,9 @@ def connect_admin_drive_link(
             db.add(cfg)
         else:
             cfg.share_url = payload.share_url.strip()
-            cfg.folder_id = folder_id
             cfg.status = "indexing"
             cfg.total_images = len(items)
-            cfg.indexed_images = 0
+            cfg.indexed_images = min(cfg.indexed_images, len(items))
             cfg.last_error = None
         db.commit()
         db.refresh(cfg)
@@ -505,14 +555,7 @@ def connect_admin_drive_link(
             daemon=True,
         ).start()
 
-        return DriveShareLinkResponse(
-            connected=False,
-            folder_id=cfg.folder_id,
-            share_url=cfg.share_url,
-            status=cfg.status,
-            total_images=cfg.total_images,
-            indexed_images=cfg.indexed_images,
-        )
+        return _build_drive_links_response(db, primary=cfg)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     except DriveAPIError as exc:
@@ -528,10 +571,12 @@ def connect_admin_drive_link(
         )
 
 
-def _run_background_refresh(access_token: str | None) -> None:
+def _run_background_refresh(access_token: str | None, folder_config_id: int) -> None:
     with SessionLocal() as bg_db:
         try:
-            bg_cfg = _get_active_folder(bg_db)
+            bg_cfg = bg_db.execute(
+                select(SharedFolderConfig).where(SharedFolderConfig.id == folder_config_id)
+            ).scalar_one_or_none()
             if bg_cfg is None:
                 return
             updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
@@ -581,7 +626,7 @@ def _auto_sync_before_search(
                     sf_service._LAST_AUTO_SYNC_BY_FOLDER[cfg.id] = now
                     threading.Thread(
                         target=_run_background_refresh,
-                        args=(access_token,),
+                        args=(access_token, cfg.id),
                         daemon=True,
                     ).start()
             return cfg
@@ -604,81 +649,79 @@ def _auto_sync_before_search(
         return cfg
 
 
+def _auto_sync_before_search_all(
+    db: Session,
+    cfgs: list[SharedFolderConfig],
+    access_token: str | None = None,
+) -> list[SharedFolderConfig]:
+    return [_auto_sync_before_search(db, cfg, access_token=access_token) for cfg in cfgs]
+
+
 @router.post(
     "/admin/drive-link/refresh",
     response_model=DriveShareLinkResponse,
     dependencies=[Depends(verify_csrf_origin), Depends(rate_limit("admin_link", 15, 60))],
 )
 def refresh_admin_drive_link(
+    link_id: int | None = Query(default=None),
     _admin: AdminUser = Depends(require_admin_session),
     connection: GoogleConnection | None = Depends(get_optional_connection),
     db: Session = Depends(get_db),
 ) -> DriveShareLinkResponse:
-    """Admin endpoint: re-scan connected Drive folder and index newly added or modified images."""
-    cfg = _get_active_folder(db)
-    if cfg is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No Google Drive share link is connected yet.",
-        )
-
-    access_token = _get_optional_access_token(connection)
-    if cfg.status == "indexing":
-        return DriveShareLinkResponse(
-            connected=False,
-            folder_id=cfg.folder_id,
-            share_url=cfg.share_url,
-            status=cfg.status,
-            total_images=cfg.total_images,
-            indexed_images=cfg.indexed_images,
-            last_error=cfg.last_error,
-        )
-
-    try:
-        # For large folders (> 50 images), run Drive scan + incremental indexing in background
-        # immediately so reverse proxies (Next.js / Render) never time out at 30s.
-        if _folder_existing_count(db, cfg.id) > 50:
-            cfg.status = "indexing"
-            cfg.last_error = None
-            db.commit()
-            db.refresh(cfg)
-            threading.Thread(
-                target=_run_background_refresh,
-                args=(access_token,),
-                daemon=True,
-            ).start()
-            return DriveShareLinkResponse(
-                connected=False,
-                folder_id=cfg.folder_id,
-                share_url=cfg.share_url,
-                status=cfg.status,
-                total_images=cfg.total_images,
-                indexed_images=cfg.indexed_images,
-                last_error=cfg.last_error,
+    """Admin endpoint: re-scan one or all connected Drive folders for newly added or modified images."""
+    if link_id is not None:
+        single = db.execute(
+            select(SharedFolderConfig).where(SharedFolderConfig.id == link_id)
+        ).scalar_one_or_none()
+        if single is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Drive share link not found.",
+            )
+        targets = [single]
+    else:
+        targets = _get_active_folders(db)
+        if not targets:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No Google Drive share link is connected yet.",
             )
 
-        updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
-            db=db,
-            config=cfg,
-            access_token=access_token,
-            max_inline=15,
-            min_interval_seconds=0.0,
-        )
-        if needs_bg and all_items:
-            threading.Thread(
-                target=_run_background_folder_index,
-                args=(updated_cfg.share_url, access_token, all_items),
-                daemon=True,
-            ).start()
-        return DriveShareLinkResponse(
-            connected=updated_cfg.status == "ready",
-            folder_id=updated_cfg.folder_id,
-            share_url=updated_cfg.share_url,
-            status=updated_cfg.status,
-            total_images=updated_cfg.total_images,
-            indexed_images=updated_cfg.indexed_images,
-            last_error=updated_cfg.last_error,
-        )
+    access_token = _get_optional_access_token(connection)
+    primary: SharedFolderConfig | None = targets[0] if link_id is not None else None
+    try:
+        for cfg in targets:
+            if cfg.status == "indexing":
+                continue
+            # Large folders (> 50 images) run Drive scan + indexing in background so proxies never time out.
+            if _folder_existing_count(db, cfg.id) > 50:
+                cfg.status = "indexing"
+                cfg.last_error = None
+                db.commit()
+                db.refresh(cfg)
+                threading.Thread(
+                    target=_run_background_refresh,
+                    args=(access_token, cfg.id),
+                    daemon=True,
+                ).start()
+                continue
+
+            updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
+                db=db,
+                config=cfg,
+                access_token=access_token,
+                max_inline=15,
+                min_interval_seconds=0.0,
+            )
+            if primary is not None:
+                primary = updated_cfg
+            if needs_bg and all_items:
+                threading.Thread(
+                    target=_run_background_folder_index,
+                    args=(updated_cfg.share_url, access_token, all_items),
+                    daemon=True,
+                ).start()
+        return _build_drive_links_response(db, primary=primary)
     except DriveAPIError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
     except SQLAlchemyError as exc:
@@ -695,20 +738,44 @@ def refresh_admin_drive_link(
     dependencies=[Depends(verify_csrf_origin)],
 )
 def delete_admin_drive_link(
+    link_id: int | None = Query(default=None),
     _admin: AdminUser = Depends(require_admin_session),
     db: Session = Depends(get_db),
 ) -> DriveShareLinkResponse:
-    """Delete the stored Google Drive share link and its indexed folder metadata."""
+    """Delete one connected Google Drive share link (by link_id) or all links."""
     try:
-        db.execute(delete(SharedFolderConfig))
+        if link_id is not None:
+            cfg = db.execute(
+                select(SharedFolderConfig).where(SharedFolderConfig.id == link_id)
+            ).scalar_one_or_none()
+            if cfg is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Drive share link not found.",
+                )
+            db.execute(delete(FaceEmbedding).where(FaceEmbedding.folder_config_id == link_id))
+            db.execute(delete(DriveImage).where(DriveImage.folder_config_id == link_id))
+            db.execute(
+                update(SelfieUpload)
+                .where(SelfieUpload.folder_config_id == link_id)
+                .values(folder_config_id=None)
+            )
+            db.delete(cfg)
+        else:
+            db.execute(delete(FaceEmbedding))
+            db.execute(delete(DriveImage))
+            db.execute(update(SelfieUpload).values(folder_config_id=None))
+            db.execute(delete(SharedFolderConfig))
         db.commit()
+    except HTTPException:
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Database error while deleting Drive link: {exc.__class__.__name__}",
         )
-    return DriveShareLinkResponse(connected=False, status="not_configured")
+    return _build_drive_links_response(db)
 
 
 @router.post(
@@ -720,17 +787,18 @@ async def public_selfie_search(
     connection: GoogleConnection | None = Depends(get_optional_connection),
     db: Session = Depends(get_db),
 ):
-    """User endpoint: store selfie in Supabase, match against connected Drive folder, return photos."""
-    cfg = _get_active_folder(db)
-    if cfg is None or cfg.status == "error":
+    """User endpoint: store selfie in Supabase, match against all connected Drive folders, return photos."""
+    cfgs = [c for c in _get_active_folders(db) if c.status != "error"]
+    if not cfgs:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="No Google Drive share link is connected yet. Ask the admin to connect a folder.",
         )
-    if cfg.status == "indexing" and cfg.indexed_images == 0:
+    if all(c.status == "indexing" for c in cfgs) and sum(c.indexed_images for c in cfgs) == 0:
+        total_found = sum(c.total_images for c in cfgs)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Gallery is starting to index ({cfg.total_images} images found). Please try again in a few seconds.",
+            detail=f"Gallery is starting to index ({total_found} images found). Please try again in a few seconds.",
         )
 
     settings = get_settings()
@@ -761,7 +829,7 @@ async def public_selfie_search(
         # Store selfie in Supabase (Storage bucket if configured + Postgres selfie_uploads)
         selfie_record = save_selfie_to_supabase(
             db=db,
-            folder_config_id=cfg.id,
+            folder_config_id=cfgs[0].id,
             filename=file.filename or "selfie.jpg",
             mime_type=detected_mime,
             raw_bytes=raw_bytes,
@@ -801,10 +869,12 @@ async def public_selfie_search(
                 "results": [],
             }
 
-        cfg = _auto_sync_before_search(db, cfg, access_token=_get_optional_access_token(connection))
+        cfgs = _auto_sync_before_search_all(
+            db, cfgs, access_token=_get_optional_access_token(connection)
+        )
         results = search_folder_faces(
             db=db,
-            folder_config_id=cfg.id,
+            folder_config_id=[c.id for c in cfgs],
             query_embedding=detected[0].embedding,
             query_embeddings=detected[0].query_variants,
         )
@@ -815,9 +885,9 @@ async def public_selfie_search(
             "status": "completed",
             "faces_detected": 1,
             "selfie_id": selfie_record.id,
-            "folder_status": cfg.status,
-            "indexed_images": cfg.indexed_images,
-            "total_images": cfg.total_images,
+            "folder_status": "indexing" if any(c.status == "indexing" for c in cfgs) else "ready",
+            "indexed_images": sum(c.indexed_images for c in cfgs),
+            "total_images": sum(c.total_images for c in cfgs),
             "results": results,
         }
     except SelfieValidationError as exc:
@@ -834,20 +904,22 @@ def public_selfie_select(
     connection: GoogleConnection | None = Depends(get_optional_connection),
     db: Session = Depends(get_db),
 ):
-    """Complete multi-face selfie search for the connected Google Drive folder."""
-    cfg = _get_active_folder(db)
-    if cfg is None:
+    """Complete multi-face selfie search across all connected Google Drive folders."""
+    cfgs = [c for c in _get_active_folders(db) if c.status != "error"]
+    if not cfgs:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No Drive folder configured.")
 
     pending = selection_store.pop(payload.selection_id, connection_id=0)
     if pending is None or not (0 <= payload.face_index < len(pending.faces)):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selection expired.")
 
-    cfg = _auto_sync_before_search(db, cfg, access_token=_get_optional_access_token(connection))
+    cfgs = _auto_sync_before_search_all(
+        db, cfgs, access_token=_get_optional_access_token(connection)
+    )
     chosen = pending.faces[payload.face_index]
     results = search_folder_faces(
         db=db,
-        folder_config_id=cfg.id,
+        folder_config_id=[c.id for c in cfgs],
         query_embedding=chosen.embedding,
         query_embeddings=chosen.query_variants,
     )
@@ -884,15 +956,15 @@ def stream_public_folder_image(
     connection: GoogleConnection | None = Depends(get_optional_connection),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
-    """Stream an image belonging to the admin-connected Drive share folder."""
-    cfg = _get_active_folder(db)
-    if cfg is None:
+    """Stream an image belonging to any admin-connected Drive share folder."""
+    folder_ids = [c.id for c in _get_active_folders(db)]
+    if not folder_ids:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No Drive folder configured.")
 
     image = db.execute(
         select(DriveImage).where(
             DriveImage.id == drive_image_id,
-            DriveImage.folder_config_id == cfg.id,
+            DriveImage.folder_config_id.in_(folder_ids),
             DriveImage.is_deleted.is_(False),
         )
     ).scalar_one_or_none()

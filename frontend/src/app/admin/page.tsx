@@ -132,6 +132,7 @@ export default function AdminPage() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [activeLinkId, setActiveLinkId] = useState<number | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -161,7 +162,6 @@ export default function AdminPage() {
       fetchAdminDriveLink()
         .then((res) => {
           setStatus(res);
-          if (res.share_url) setShareUrl(res.share_url);
         })
         .catch((e) => {
           setErr(
@@ -267,23 +267,25 @@ export default function AdminPage() {
     return () => clearInterval(t);
   }, [status?.status, limit, loadImages]);
 
-  const handleRefreshDrive = async () => {
+  const handleRefreshDrive = async (linkId?: number) => {
     setRefreshing(true);
+    setActiveLinkId(linkId ?? null);
     setErr(null);
     setMsg(null);
     try {
-      const res = await refreshAdminDriveLink();
+      const res = await refreshAdminDriveLink(linkId);
       setStatus(res);
       await Promise.all([loadImages(limit), loadSelfies()]);
       setMsg(
         res.status === "indexing"
           ? `Found new Drive images (${res.indexed_images} of ${res.total_images} indexed so far). Continuing in background...`
-          : `Refreshed Drive folder: ${res.indexed_images} of ${res.total_images} image(s) indexed.`
+          : `Refreshed Drive folder(s): ${res.indexed_images} of ${res.total_images} image(s) indexed.`
       );
     } catch (e2) {
       setErr(e2 instanceof Error ? e2.message : "Failed to refresh Drive images.");
     } finally {
       setRefreshing(false);
+      setActiveLinkId(null);
     }
   };
 
@@ -296,11 +298,12 @@ export default function AdminPage() {
     try {
       const res = await connectAdminDriveLink(shareUrl.trim());
       setStatus(res);
+      setShareUrl("");
       await loadImages(limit);
       setMsg(
         res.status === "indexing"
-          ? `Connected Drive folder (${res.folder_id}). Indexing ${res.total_images} image(s) in background...`
-          : `Connected Drive folder (${res.folder_id}) and indexed ${res.indexed_images} of ${res.total_images} image(s).`
+          ? `Added Drive folder (${res.folder_id}). Indexing in background (${res.indexed_images} / ${res.total_images} total across ${res.links?.length ?? 1} link(s))...`
+          : `Added Drive folder (${res.folder_id})! Total indexed: ${res.indexed_images} of ${res.total_images} image(s) across ${res.links?.length ?? 1} link(s).`
       );
     } catch (e2) {
       setErr(e2 instanceof Error ? e2.message : "Failed to connect Drive share link.");
@@ -309,21 +312,28 @@ export default function AdminPage() {
     }
   };
 
-  const handleDelete = async () => {
+  const handleDelete = async (linkId?: number) => {
     setBusy(true);
+    setActiveLinkId(linkId ?? null);
     setErr(null);
     setMsg(null);
     try {
-      const res = await deleteAdminDriveLink();
+      const res = await deleteAdminDriveLink(linkId);
       setStatus(res);
-      setShareUrl("");
-      setImages([]);
-      setTotalImages(0);
-      setMsg("Drive link deleted from database. You can now paste and connect a new link.");
+      if (linkId === undefined || (res.links?.length ?? 0) === 0) {
+        setShareUrl("");
+      }
+      await loadImages(limit);
+      setMsg(
+        linkId !== undefined
+          ? "Drive link deleted from database."
+          : "All Drive links deleted from database. You can now paste and connect a new link."
+      );
     } catch (e2) {
       setErr(e2 instanceof Error ? e2.message : "Failed to delete Drive link.");
     } finally {
       setBusy(false);
+      setActiveLinkId(null);
     }
   };
 
@@ -503,7 +513,7 @@ export default function AdminPage() {
             htmlFor="drive-share-link"
             className="block text-sm font-medium text-slate-900 dark:text-zinc-100"
           >
-            Google Drive Folder Share Link
+            Add Google Drive Folder Share Link
           </label>
           <input
             id="drive-share-link"
@@ -515,7 +525,7 @@ export default function AdminPage() {
             className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:focus:border-zinc-400"
           />
           <p className="mt-1.5 text-xs text-slate-500 dark:text-zinc-400">
-            Make sure the folder is shared as &ldquo;Anyone with the link → Viewer&rdquo;.
+            Make sure each folder is shared as &ldquo;Anyone with the link → Viewer&rdquo;. You can add multiple Drive folder links and guests will be matched across all of them.
           </p>
         </div>
 
@@ -525,9 +535,9 @@ export default function AdminPage() {
             disabled={busy || !shareUrl.trim()}
             className="w-full cursor-pointer rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
           >
-            {busy ? "Working..." : "Connect & Index Folder"}
+            {busy && activeLinkId === null ? "Adding..." : "Add & Index Drive Link"}
           </button>
-          {status?.folder_id || status?.share_url ? (
+          {(status?.links?.length ?? 0) > 0 || status?.folder_id ? (
             <>
               <button
                 type="button"
@@ -535,7 +545,7 @@ export default function AdminPage() {
                 onClick={() => void handleRefreshDrive()}
                 className="w-full cursor-pointer rounded-lg border border-slate-300 bg-white px-5 py-2.5 text-sm font-medium text-slate-800 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:hover:bg-zinc-800"
               >
-                {refreshing ? "Refreshing..." : "Refresh Images"}
+                {refreshing && activeLinkId === null ? "Refreshing All..." : "Refresh All Links"}
               </button>
               <button
                 type="button"
@@ -543,7 +553,7 @@ export default function AdminPage() {
                 onClick={() => void handleDelete()}
                 className="w-full cursor-pointer rounded-lg border border-rose-200 bg-rose-50 px-5 py-2.5 text-sm font-medium text-rose-800 transition hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200 dark:hover:bg-rose-950/60"
               >
-                Delete Drive Link
+                Delete All Links
               </button>
             </>
           ) : null}
@@ -553,11 +563,22 @@ export default function AdminPage() {
       {loading ? (
         <SkeletonCard />
       ) : status ? (
-        <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-5 text-sm shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 text-sm shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-medium text-slate-900 dark:text-zinc-100">
-              Connection Status
-            </span>
+            <div>
+              <span className="font-medium text-slate-900 dark:text-zinc-100">
+                Connected Drive Links ({status.links?.length ?? (status.folder_id ? 1 : 0)})
+              </span>
+              {(status.links?.length ?? 0) > 0 || status.folder_id ? (
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
+                  Total Indexed:{" "}
+                  <strong className="text-slate-900 dark:text-zinc-100">
+                    {status.indexed_images}
+                  </strong>{" "}
+                  / {status.total_images}
+                </p>
+              ) : null}
+            </div>
             <span
               className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold uppercase ${
                 status.connected
@@ -571,7 +592,68 @@ export default function AdminPage() {
             </span>
           </div>
 
-          {status.folder_id ? (
+          {status.links && status.links.length > 0 ? (
+            <div className="space-y-3">
+              {status.links.map((link, idx) => (
+                <div
+                  key={link.id}
+                  className="flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 sm:flex-row sm:items-center sm:justify-between dark:border-zinc-800 dark:bg-zinc-950/60"
+                >
+                  <div className="min-w-0 space-y-1 text-xs text-slate-600 dark:text-zinc-400">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-slate-900 dark:text-zinc-100">
+                        Link #{idx + 1}
+                      </span>
+                      <span
+                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                          link.status === "ready"
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-200"
+                            : link.status === "error"
+                              ? "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200"
+                              : "border-slate-200 bg-slate-100 text-slate-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                        }`}
+                      >
+                        {link.status.replace("_", " ")}
+                      </span>
+                      <span>
+                        <strong className="text-slate-900 dark:text-zinc-100">
+                          {link.indexed_images}
+                        </strong>{" "}
+                        / {link.total_images} images
+                      </span>
+                    </div>
+                    <p className="break-all font-mono text-[11px]">Folder ID: {link.folder_id}</p>
+                    <p className="truncate text-[11px] text-slate-500 dark:text-zinc-500">
+                      {link.share_url}
+                    </p>
+                    {link.last_error ? (
+                      <p className="break-words text-[11px] text-rose-600 dark:text-rose-400">
+                        {link.last_error}
+                      </p>
+                    ) : null}
+                  </div>
+                  <div className="flex shrink-0 flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={busy || refreshing}
+                      onClick={() => void handleRefreshDrive(link.id)}
+                      className="cursor-pointer rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      {refreshing && activeLinkId === link.id ? "Refreshing..." : "Refresh"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || refreshing}
+                      onClick={() => void handleDelete(link.id)}
+                      className="cursor-pointer rounded-md border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-800 transition hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200 dark:hover:bg-rose-950/60"
+                    >
+                      {busy && activeLinkId === link.id ? "Deleting..." : "Delete"}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : status.folder_id ? (
             <div className="space-y-1 pt-1 text-xs text-slate-600 dark:text-zinc-400">
               <p className="break-all font-mono">Folder ID: {status.folder_id}</p>
               <p>
@@ -588,7 +670,7 @@ export default function AdminPage() {
             </p>
           )}
 
-          {status.last_error ? (
+          {status.last_error && (!status.links || status.links.length === 0) ? (
             <p className="break-words rounded-md bg-rose-50 p-2.5 text-xs text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">
               {status.last_error}
             </p>

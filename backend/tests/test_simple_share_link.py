@@ -690,3 +690,121 @@ def test_admin_login_default_and_update_credentials(db_session) -> None:
     assert ok_new.status_code == 200
     assert ok_new.json()["authenticated"] is True
     assert ok_new.json()["email"] == "owner@wedding.com"
+
+
+def test_multiple_drive_links_add_refresh_delete_and_search(db_session, monkeypatch) -> None:
+    def fake_list(folder_id: str, access_token=None):
+        if folder_id == "FolderAlpha12345":
+            return [
+                {"id": "fA-1", "name": "ceremony.jpg", "mimeType": "image/jpeg", "md5Checksum": "ma1"},
+                {"id": "fA-other", "name": "stranger.jpg", "mimeType": "image/jpeg", "md5Checksum": "ma2"},
+            ]
+        if folder_id == "FolderBeta67890":
+            return [
+                {"id": "fB-1", "name": "reception.jpg", "mimeType": "image/jpeg", "md5Checksum": "mb1"},
+            ]
+        return []
+
+    monkeypatch.setattr(sf_service, "list_shared_folder_images", fake_list)
+    monkeypatch.setattr(
+        sf_service,
+        "stream_shared_file",
+        lambda file_id, dest_path, max_bytes, access_token=None, thumbnail_link=None: dest_path.write_bytes(file_id.encode("utf-8")) or len(file_id),
+    )
+
+    vec_user = [1.0, 0.0] + [0.0] * 126
+    vec_other = [0.0, 1.0] + [0.0] * 126
+
+    def fake_extract(path):
+        marker = path.read_bytes()
+        emb = vec_user if marker in (b"fA-1", b"fB-1") else vec_other
+        return [
+            face_pipeline.DetectedFaceResult(
+                bbox_x=10,
+                bbox_y=10,
+                bbox_w=50,
+                bbox_h=50,
+                confidence=0.98,
+                blur_score=100.0,
+                quality_passed=True,
+                quality_reason="ok",
+                orientation_deg=0,
+                model_name="yunet+sface",
+                embedding=emb,
+            )
+        ]
+
+    monkeypatch.setattr(sf_service, "extract_faces_and_embeddings", fake_extract)
+    monkeypatch.setattr(
+        "app.api.simple.extract_faces_and_embeddings",
+        lambda _p: [
+            face_pipeline.DetectedFaceResult(
+                bbox_x=10,
+                bbox_y=10,
+                bbox_w=50,
+                bbox_h=50,
+                confidence=0.99,
+                blur_score=110.0,
+                quality_passed=True,
+                quality_reason="ok",
+                orientation_deg=0,
+                model_name="yunet+sface",
+                embedding=vec_user,
+            )
+        ],
+    )
+
+    _login_default_admin()
+    r1 = client.post(
+        "/api/v1/admin/drive-link",
+        json={"share_url": "https://drive.google.com/drive/folders/FolderAlpha12345?usp=sharing"},
+    )
+    assert r1.status_code == 200
+    assert len(r1.json()["links"]) == 1
+
+    r2 = client.post(
+        "/api/v1/admin/drive-link",
+        json={"share_url": "https://drive.google.com/drive/folders/FolderBeta67890?usp=sharing"},
+    )
+    assert r2.status_code == 200
+    body2 = r2.json()
+    assert len(body2["links"]) == 2
+    assert body2["total_images"] == 3
+    assert body2["indexed_images"] == 3
+
+    link_a_id = body2["links"][0]["id"]
+    link_b_id = body2["links"][1]["id"]
+
+    # Admin gallery shows images from both links
+    imgs = client.get("/api/v1/admin/drive-images").json()
+    assert imgs["total"] == 3
+
+    # Selfie search matches photos across BOTH Drive links
+    jpeg = _make_jpeg_bytes()
+    search_all = client.post(
+        "/api/v1/public/selfie-search",
+        files={"file": ("selfie.jpg", jpeg, "image/jpeg")},
+    )
+    assert search_all.status_code == 200
+    matched_ids = {r["drive_file_id"] for r in search_all.json()["results"]}
+    assert matched_ids == {"fA-1", "fB-1"}
+
+    # Per-link refresh succeeds
+    ref_b = client.post(f"/api/v1/admin/drive-link/refresh?link_id={link_b_id}")
+    assert ref_b.status_code == 200
+    assert len(ref_b.json()["links"]) == 2
+
+    # Deleting Link A removes only Link A, leaving Link B active
+    del_a = client.delete(f"/api/v1/admin/drive-link?link_id={link_a_id}")
+    assert del_a.status_code == 200
+    del_body = del_a.json()
+    assert len(del_body["links"]) == 1
+    assert del_body["links"][0]["folder_id"] == "FolderBeta67890"
+    assert del_body["total_images"] == 1
+
+    search_after = client.post(
+        "/api/v1/public/selfie-search",
+        files={"file": ("selfie2.jpg", jpeg, "image/jpeg")},
+    )
+    assert search_after.status_code == 200
+    assert [r["drive_file_id"] for r in search_after.json()["results"]] == ["fB-1"]

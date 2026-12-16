@@ -1,4 +1,5 @@
 from collections import deque
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -410,7 +411,10 @@ def sync_and_index_shared_folder(
     folder_id = extract_folder_id(share_url)
 
     config = db.execute(
-        select(SharedFolderConfig).order_by(SharedFolderConfig.id.desc()).limit(1)
+        select(SharedFolderConfig)
+        .where(SharedFolderConfig.folder_id == folder_id)
+        .order_by(SharedFolderConfig.id.desc())
+        .limit(1)
     ).scalar_one_or_none()
     if config is None:
         config = SharedFolderConfig(share_url=share_url.strip(), folder_id=folder_id, status="indexing")
@@ -418,11 +422,7 @@ def sync_and_index_shared_folder(
         db.commit()
         db.refresh(config)
     else:
-        if config.folder_id != folder_id:
-            db.execute(delete(FaceEmbedding).where(FaceEmbedding.folder_config_id == config.id))
-            db.execute(delete(DriveImage).where(DriveImage.folder_config_id == config.id))
         config.share_url = share_url.strip()
-        config.folder_id = folder_id
         config.status = "indexing"
         config.last_error = None
         db.commit()
@@ -616,13 +616,21 @@ def _format_folder_match(face: FaceEmbedding, img: DriveImage, sim: float) -> di
 
 def search_folder_faces(
     db: Session,
-    folder_config_id: int,
+    folder_config_id: int | Sequence[int],
     query_embedding: list[float],
     threshold: float | None = None,
     limit: int = 500,
     query_embeddings: list[list[float]] | None = None,
 ) -> list[dict]:
-    """Search pgvector embeddings scoped to the admin-connected Google Drive folder."""
+    """Search pgvector embeddings scoped to the admin-connected Google Drive folder(s)."""
+    folder_ids = (
+        [folder_config_id]
+        if isinstance(folder_config_id, int)
+        else [int(fid) for fid in folder_config_id]
+    )
+    if not folder_ids:
+        return []
+
     settings = get_settings()
     min_sim = threshold if threshold is not None else settings.face_similarity_threshold
     extra_vecs = query_embeddings or []
@@ -637,8 +645,8 @@ def search_folder_faces(
         return []
 
     filters = [
-        FaceEmbedding.folder_config_id == folder_config_id,
-        DriveImage.folder_config_id == folder_config_id,
+        FaceEmbedding.folder_config_id.in_(folder_ids),
+        DriveImage.folder_config_id.in_(folder_ids),
         DriveImage.is_deleted.is_(False),
         FaceEmbedding.quality_passed.is_(True),
         FaceEmbedding.confidence >= 0.70,

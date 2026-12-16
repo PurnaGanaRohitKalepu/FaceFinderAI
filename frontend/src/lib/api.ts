@@ -520,6 +520,16 @@ export async function updateAdminCredentials(
   return data;
 }
 
+export interface AdminDriveLinkItem {
+  id: number;
+  folder_id: string;
+  share_url: string;
+  status: string;
+  total_images: number;
+  indexed_images: number;
+  last_error?: string | null;
+}
+
 export interface AdminDriveLinkStatus {
   connected: boolean;
   folder_id?: string | null;
@@ -528,6 +538,7 @@ export interface AdminDriveLinkStatus {
   total_images: number;
   indexed_images: number;
   last_error?: string | null;
+  links?: AdminDriveLinkItem[];
 }
 
 export async function fetchAdminDriveLink(): Promise<AdminDriveLinkStatus> {
@@ -551,8 +562,9 @@ export async function connectAdminDriveLink(shareUrl: string): Promise<AdminDriv
   return (await res.json()) as AdminDriveLinkStatus;
 }
 
-export async function refreshAdminDriveLink(): Promise<AdminDriveLinkStatus> {
-  const res = await apiFetch("/api/v1/admin/drive-link/refresh", {
+export async function refreshAdminDriveLink(linkId?: number): Promise<AdminDriveLinkStatus> {
+  const query = linkId !== undefined ? `?link_id=${linkId}` : "";
+  const res = await apiFetch(`/api/v1/admin/drive-link/refresh${query}`, {
     method: "POST",
   });
   if (!res.ok) {
@@ -562,8 +574,9 @@ export async function refreshAdminDriveLink(): Promise<AdminDriveLinkStatus> {
   return (await res.json()) as AdminDriveLinkStatus;
 }
 
-export async function deleteAdminDriveLink(): Promise<AdminDriveLinkStatus> {
-  const res = await apiFetch("/api/v1/admin/drive-link", {
+export async function deleteAdminDriveLink(linkId?: number): Promise<AdminDriveLinkStatus> {
+  const query = linkId !== undefined ? `?link_id=${linkId}` : "";
+  const res = await apiFetch(`/api/v1/admin/drive-link${query}`, {
     method: "DELETE",
   });
   if (!res.ok) {

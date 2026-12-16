@@ -30,16 +30,19 @@ async def lifespan(_app: FastAPI):
 
         with SessionLocal() as db:
             ensure_default_admin(db)
-            cfg = db.execute(
-                select(SharedFolderConfig)
-                .where(SharedFolderConfig.status == "indexing")
-                .order_by(SharedFolderConfig.id.desc())
-                .limit(1)
-            ).scalar_one_or_none()
-            if cfg is not None:
-                share_url = cfg.share_url
+            indexing_cfgs = (
+                db.execute(
+                    select(SharedFolderConfig)
+                    .where(SharedFolderConfig.status == "indexing")
+                    .order_by(SharedFolderConfig.id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            for cfg in indexing_cfgs:
                 threading.Thread(
-                    target=lambda: _resume_folder_index(share_url),
+                    target=_resume_folder_index,
+                    args=(cfg.share_url,),
                     daemon=True,
                 ).start()
     except Exception:
