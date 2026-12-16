@@ -824,23 +824,6 @@ export default function AdminPage() {
         <form onSubmit={(e) => void handleUpdateCredentials(e)} className="grid gap-4 sm:grid-cols-3">
           <div>
             <label
-              htmlFor="admin-current-password"
-              className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
-            >
-              Current Password
-            </label>
-            <PasswordInput
-              id="admin-current-password"
-              required
-              autoComplete="current-password"
-              value={currentPassword}
-              onChange={setCurrentPassword}
-              inputClassName="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-            />
-          </div>
-
-          <div>
-            <label
               htmlFor="admin-new-email"
               className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
             >
@@ -850,9 +833,28 @@ export default function AdminPage() {
               id="admin-new-email"
               type="email"
               required
+              placeholder="example@facefinder.com"
               value={newEmail}
               onChange={(e) => setNewEmail(e.target.value)}
-              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="admin-current-password"
+              className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
+            >
+              Current Password
+            </label>
+            <PasswordInput
+              id="admin-current-password"
+              required
+              autoComplete="current-password"
+              placeholder="Enter current password"
+              value={currentPassword}
+              onChange={setCurrentPassword}
+              inputClassName="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
             />
           </div>
 
