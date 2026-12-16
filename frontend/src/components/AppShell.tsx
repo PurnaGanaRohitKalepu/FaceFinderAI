@@ -129,6 +129,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </header>
 
       <main className="w-full flex-1 px-4 py-4 sm:px-8">{children}</main>
+
+      <footer className="border-t border-slate-200/70 py-3 text-center text-xs text-slate-500 dark:border-zinc-800/70 dark:text-zinc-400">
+        Made by Gana Rohith
+      </footer>
     </div>
   );
 }
