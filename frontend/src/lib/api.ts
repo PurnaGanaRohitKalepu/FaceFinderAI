@@ -125,7 +125,7 @@ function setStoredAdminToken(token?: string | null): void {
   }
 }
 
-function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   if (path.startsWith("/api/v1/admin")) {
     const token = getStoredAdminToken();
@@ -133,12 +133,20 @@ function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
       headers.set("Authorization", `Bearer ${token}`);
     }
   }
-  return fetch(`${resolveApiBaseUrl()}${path}`, {
-    ...init,
-    headers,
-    credentials: "include",
-    cache: "no-store",
-  });
+  const baseUrl = resolveApiBaseUrl();
+  try {
+    return await fetch(`${baseUrl}${path}`, {
+      ...init,
+      headers,
+      credentials: "include",
+      cache: "no-store",
+    });
+  } catch {
+    const target = baseUrl || (typeof window !== "undefined" ? window.location.origin : "API");
+    throw new Error(
+      `Cannot reach backend API (${target}). Verify the backend server is online and CORS allows this site.`
+    );
+  }
 }
 
 export async function fetchHealth(): Promise<{

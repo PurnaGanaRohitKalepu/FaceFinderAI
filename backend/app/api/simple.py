@@ -788,7 +788,13 @@ async def public_selfie_search(
     db: Session = Depends(get_db),
 ):
     """User endpoint: store selfie in Supabase, match against all connected Drive folders, return photos."""
-    cfgs = [c for c in _get_active_folders(db) if c.status != "error"]
+    try:
+        cfgs = [c for c in _get_active_folders(db) if c.status != "error"]
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database error checking Drive folder: {exc.__class__.__name__}",
+        )
     if not cfgs:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -894,6 +900,12 @@ async def public_selfie_search(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     except FaceModelError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database error during selfie search: {exc.__class__.__name__}",
+        )
     finally:
         cleanup_temp_selfie(tmp_path)
 
@@ -905,36 +917,43 @@ def public_selfie_select(
     db: Session = Depends(get_db),
 ):
     """Complete multi-face selfie search across all connected Google Drive folders."""
-    cfgs = [c for c in _get_active_folders(db) if c.status != "error"]
-    if not cfgs:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No Drive folder configured.")
+    try:
+        cfgs = [c for c in _get_active_folders(db) if c.status != "error"]
+        if not cfgs:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No Drive folder configured.")
 
-    pending = selection_store.pop(payload.selection_id, connection_id=0)
-    if pending is None or not (0 <= payload.face_index < len(pending.faces)):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selection expired.")
+        pending = selection_store.pop(payload.selection_id, connection_id=0)
+        if pending is None or not (0 <= payload.face_index < len(pending.faces)):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selection expired.")
 
-    cfgs = _auto_sync_before_search_all(
-        db, cfgs, access_token=_get_optional_access_token(connection)
-    )
-    chosen = pending.faces[payload.face_index]
-    results = search_folder_faces(
-        db=db,
-        folder_config_id=[c.id for c in cfgs],
-        query_embedding=chosen.embedding,
-        query_embeddings=chosen.query_variants,
-    )
-    if pending.source_type.startswith("selfie:"):
-        sid = int(pending.source_type.split(":", 1)[1])
-        rec = db.execute(select(SelfieUpload).where(SelfieUpload.id == sid)).scalar_one_or_none()
-        if rec is not None:
-            rec.matched_count = len(results)
-            db.commit()
+        cfgs = _auto_sync_before_search_all(
+            db, cfgs, access_token=_get_optional_access_token(connection)
+        )
+        chosen = pending.faces[payload.face_index]
+        results = search_folder_faces(
+            db=db,
+            folder_config_id=[c.id for c in cfgs],
+            query_embedding=chosen.embedding,
+            query_embeddings=chosen.query_variants,
+        )
+        if pending.source_type.startswith("selfie:"):
+            sid = int(pending.source_type.split(":", 1)[1])
+            rec = db.execute(select(SelfieUpload).where(SelfieUpload.id == sid)).scalar_one_or_none()
+            if rec is not None:
+                rec.matched_count = len(results)
+                db.commit()
 
-    return {
-        "status": "completed",
-        "faces_detected": len(pending.faces),
-        "results": results,
-    }
+        return {
+            "status": "completed",
+            "faces_detected": len(pending.faces),
+            "results": results,
+        }
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database error during face selection: {exc.__class__.__name__}",
+        )
 
 
 @router.post("/public/face-position")
