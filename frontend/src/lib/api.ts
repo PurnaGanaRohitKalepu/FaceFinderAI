@@ -655,12 +655,16 @@ export async function checkPublicFacePosition(frameBlob: Blob): Promise<FacePosi
   return (await res.json()) as FacePositionResult;
 }
 
-export function getPublicImagePreviewUrl(driveImageId: number): string {
-  return `${resolveApiBaseUrl()}/api/v1/public/images/${driveImageId}/content`;
+export function getPublicImagePreviewUrl(driveFileId: string, size: "w800" | "w1600" = "w800"): string {
+  return `https://lh3.googleusercontent.com/d/${encodeURIComponent(driveFileId)}=${size}`;
 }
 
-export function getPublicImageDownloadUrl(driveImageId: number): string {
-  return `${resolveApiBaseUrl()}/api/v1/public/images/${driveImageId}/content?download=true`;
+export function getPublicImageFallbackUrl(driveFileId: string): string {
+  return `https://drive.google.com/thumbnail?id=${encodeURIComponent(driveFileId)}&sz=w1200`;
+}
+
+export function getPublicImageDownloadUrl(driveFileId: string): string {
+  return `https://lh3.googleusercontent.com/d/${encodeURIComponent(driveFileId)}=s0`;
 }
 
 export interface AdminDriveImageItem {

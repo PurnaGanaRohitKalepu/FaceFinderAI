@@ -6,6 +6,7 @@ import { SkeletonGrid } from "@/components/Skeleton";
 import {
   checkPublicFacePosition,
   getPublicImageDownloadUrl,
+  getPublicImageFallbackUrl,
   getPublicImagePreviewUrl,
   publicSelectFace,
   publicSelfieSearch,
@@ -231,12 +232,14 @@ export default function UserLandingPage() {
     }
   };
 
-  const handleDownloadPhoto = async (driveImageId: number, filename: string) => {
+  const handleDownloadPhoto = async (
+    driveImageId: number,
+    driveFileId: string,
+    filename: string
+  ) => {
     setDownloadingId(driveImageId);
     try {
-      const res = await fetch(getPublicImageDownloadUrl(driveImageId), {
-        credentials: "include",
-      });
+      const res = await fetch(getPublicImageDownloadUrl(driveFileId));
       if (!res.ok) {
         throw new Error(`Download failed (${res.status})`);
       }
@@ -485,8 +488,16 @@ export default function UserLandingPage() {
                 >
                   <div className="relative aspect-[4/3] bg-slate-100 dark:bg-zinc-950">
                     <img
-                      src={getPublicImagePreviewUrl(photo.drive_image_id)}
+                      src={getPublicImagePreviewUrl(photo.drive_file_id, "w800")}
                       alt={photo.image_name}
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        const fallback = getPublicImageFallbackUrl(photo.drive_file_id);
+                        if (e.currentTarget.src !== fallback) {
+                          e.currentTarget.src = fallback;
+                        }
+                      }}
                       onClick={() => setPreviewIdx(idx)}
                       className="h-full w-full cursor-pointer object-cover"
                     />
@@ -499,7 +510,11 @@ export default function UserLandingPage() {
                       type="button"
                       disabled={downloadingId === photo.drive_image_id}
                       onClick={() =>
-                        void handleDownloadPhoto(photo.drive_image_id, photo.image_name)
+                        void handleDownloadPhoto(
+                          photo.drive_image_id,
+                          photo.drive_file_id,
+                          photo.image_name
+                        )
                       }
                       className="shrink-0 cursor-pointer font-medium text-slate-900 underline disabled:opacity-50 dark:text-zinc-100"
                     >
@@ -531,6 +546,7 @@ export default function UserLandingPage() {
                   onClick={() =>
                     void handleDownloadPhoto(
                       previewPhoto.drive_image_id,
+                      previewPhoto.drive_file_id,
                       previewPhoto.image_name
                     )
                   }
@@ -551,8 +567,15 @@ export default function UserLandingPage() {
             </div>
             <div className="flex flex-1 items-center justify-center overflow-auto p-4">
               <img
-                src={getPublicImagePreviewUrl(previewPhoto.drive_image_id)}
+                src={getPublicImagePreviewUrl(previewPhoto.drive_file_id, "w1600")}
                 alt={previewPhoto.image_name}
+                referrerPolicy="no-referrer"
+                onError={(e) => {
+                  const fallback = getPublicImageFallbackUrl(previewPhoto.drive_file_id);
+                  if (e.currentTarget.src !== fallback) {
+                    e.currentTarget.src = fallback;
+                  }
+                }}
                 className="max-h-[74vh] max-w-full rounded-lg object-contain"
               />
             </div>

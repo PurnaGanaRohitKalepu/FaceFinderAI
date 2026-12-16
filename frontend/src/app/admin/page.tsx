@@ -13,6 +13,7 @@ import {
   fetchAdminSelfies,
   fetchAdminSession,
   getPublicImageDownloadUrl,
+  getPublicImageFallbackUrl,
   getPublicImagePreviewUrl,
   loginAdmin,
   logoutAdmin,
@@ -353,12 +354,14 @@ export default function AdminPage() {
     }
   };
 
-  const handleDownloadPhoto = async (driveImageId: number, filename: string) => {
+  const handleDownloadPhoto = async (
+    driveImageId: number,
+    driveFileId: string,
+    filename: string
+  ) => {
     setDownloadingId(driveImageId);
     try {
-      const res = await fetch(getPublicImageDownloadUrl(driveImageId), {
-        credentials: "include",
-      });
+      const res = await fetch(getPublicImageDownloadUrl(driveFileId));
       if (!res.ok) throw new Error(`Download failed (${res.status})`);
       const blob = await res.blob();
       const blobUrl = URL.createObjectURL(blob);
@@ -766,9 +769,16 @@ export default function AdminPage() {
                 >
                   <div className="relative aspect-[4/3] bg-slate-100 dark:bg-zinc-950">
                     <img
-                      src={getPublicImagePreviewUrl(img.id)}
+                      src={getPublicImagePreviewUrl(img.drive_file_id, "w800")}
                       alt={img.name}
                       loading="lazy"
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        const fallback = getPublicImageFallbackUrl(img.drive_file_id);
+                        if (e.currentTarget.src !== fallback) {
+                          e.currentTarget.src = fallback;
+                        }
+                      }}
                       className="h-full w-full object-cover"
                     />
                     <span className="absolute top-2 right-2 rounded-full bg-black/75 px-2 py-0.5 text-[11px] font-medium text-white">
@@ -782,7 +792,7 @@ export default function AdminPage() {
                     <button
                       type="button"
                       disabled={downloadingId === img.id}
-                      onClick={() => void handleDownloadPhoto(img.id, img.name)}
+                      onClick={() => void handleDownloadPhoto(img.id, img.drive_file_id, img.name)}
                       className="shrink-0 cursor-pointer font-medium text-slate-700 underline disabled:opacity-50 dark:text-zinc-300"
                     >
                       {downloadingId === img.id ? "..." : "Download"}
