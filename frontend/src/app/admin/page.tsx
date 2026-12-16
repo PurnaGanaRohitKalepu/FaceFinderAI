@@ -1,0 +1,463 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useState } from "react";
+import { SkeletonCard, SkeletonGrid } from "@/components/Skeleton";
+import {
+  connectAdminDriveLink,
+  deleteAdminDriveLink,
+  deleteAdminSelfie,
+  fetchAdminDriveImages,
+  fetchAdminDriveLink,
+  fetchAdminSelfies,
+  getAdminSelfieImageUrl,
+  getPublicImageDownloadUrl,
+  getPublicImagePreviewUrl,
+  type AdminDriveImageItem,
+  type AdminDriveLinkStatus,
+  type AdminSelfieItem,
+} from "@/lib/api";
+
+export default function AdminPage() {
+  const [shareUrl, setShareUrl] = useState("");
+  const [status, setStatus] = useState<AdminDriveLinkStatus | null>(null);
+  const [images, setImages] = useState<AdminDriveImageItem[]>([]);
+  const [totalImages, setTotalImages] = useState(0);
+  const [selfies, setSelfies] = useState<AdminSelfieItem[]>([]);
+  const [totalSelfies, setTotalSelfies] = useState(0);
+  const [deletingSelfieId, setDeletingSelfieId] = useState<number | null>(null);
+  const [downloadingId, setDownloadingId] = useState<number | null>(null);
+  const [limit, setLimit] = useState(48);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  const loadImages = useCallback(async (pageLimit: number) => {
+    try {
+      const data = await fetchAdminDriveImages(pageLimit, 0);
+      setImages(data.items);
+      setTotalImages(data.total);
+    } catch {
+      // Ignore if DB is offline; status card shows DB error
+    }
+  }, []);
+
+  const loadSelfies = useCallback(async () => {
+    try {
+      const data = await fetchAdminSelfies(48, 0);
+      setSelfies(data.items);
+      setTotalSelfies(data.total);
+    } catch {
+      // Ignore if DB is offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void Promise.all([
+      fetchAdminDriveLink()
+        .then((res) => {
+          setStatus(res);
+          if (res.share_url) setShareUrl(res.share_url);
+        })
+        .catch((e) => {
+          setErr(
+            e instanceof Error
+              ? `Cannot reach backend API: ${e.message}`
+              : "Cannot reach backend API."
+          );
+        }),
+      loadImages(48),
+      loadSelfies(),
+    ]).finally(() => setLoading(false));
+  }, [loadImages, loadSelfies]);
+
+  useEffect(() => {
+    if (status?.status !== "indexing") return;
+    const t = setInterval(() => {
+      void fetchAdminDriveLink().then(setStatus).catch(() => {});
+      void loadImages(limit);
+    }, 3000);
+    const handleDeleteSelfie = async (selfieId: number) => {
+    setDeletingSelfieId(selfieId);
+    setErr(null);
+    setMsg(null);
+    try {
+      await deleteAdminSelfie(selfieId);
+      setSelfies((prev) => prev.filter((s) => s.id !== selfieId));
+      setTotalSelfies((prev) => Math.max(0, prev - 1));
+      setMsg(`Deleted selfie #${selfieId} from database and storage.`);
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : "Failed to delete selfie.");
+    } finally {
+      setDeletingSelfieId(null);
+    }
+  };
+
+  const handleDownloadPhoto = async (driveImageId: number, filename: string) => {
+    setDownloadingId(driveImageId);
+    try {
+      const res = await fetch(getPublicImageDownloadUrl(driveImageId), {
+        credentials: "include",
+      });
+      if (!res.ok) throw new Error(`Download failed (${res.status})`);
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : "Failed to download image.");
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  return () => clearInterval(t);
+  }, [status?.status, limit, loadImages]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!shareUrl.trim()) return;
+    setBusy(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const res = await connectAdminDriveLink(shareUrl.trim());
+      setStatus(res);
+      await loadImages(limit);
+      setMsg(
+        res.status === "indexing"
+          ? `Connected Drive folder (${res.folder_id}). Indexing ${res.total_images} image(s) in background...`
+          : `Connected Drive folder (${res.folder_id}) and indexed ${res.indexed_images} of ${res.total_images} image(s).`
+      );
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : "Failed to connect Drive share link.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    setBusy(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const res = await deleteAdminDriveLink();
+      setStatus(res);
+      setShareUrl("");
+      setImages([]);
+      setTotalImages(0);
+      setMsg("Drive link deleted from database. You can now paste and connect a new link.");
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : "Failed to delete Drive link.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteSelfie = async (selfieId: number) => {
+    setDeletingSelfieId(selfieId);
+    setErr(null);
+    setMsg(null);
+    try {
+      await deleteAdminSelfie(selfieId);
+      setSelfies((prev) => prev.filter((s) => s.id !== selfieId));
+      setTotalSelfies((prev) => Math.max(0, prev - 1));
+      setMsg(`Deleted selfie #${selfieId} from database and storage.`);
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : "Failed to delete selfie.");
+    } finally {
+      setDeletingSelfieId(null);
+    }
+  };
+
+  const handleDownloadPhoto = async (driveImageId: number, filename: string) => {
+    setDownloadingId(driveImageId);
+    try {
+      const res = await fetch(getPublicImageDownloadUrl(driveImageId), {
+        credentials: "include",
+      });
+      if (!res.ok) throw new Error(`Download failed (${res.status})`);
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : "Failed to download image.");
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-6 py-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0 flex-1">
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-zinc-50">
+            Admin — Connect Google Drive Link
+          </h1>
+          <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
+            Paste your Google Drive folder share link below. Users on the landing page will
+            search only the images inside this folder using their selfie.
+          </p>
+        </div>
+        <Link
+          href="/"
+          className="shrink-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+        >
+          Open User Page
+        </Link>
+      </div>
+
+      {msg ? (
+        <div className="break-words rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-200">
+          {msg}
+        </div>
+      ) : null}
+
+      {err ? (
+        <div className="break-words rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200">
+          {err}
+        </div>
+      ) : null}
+
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
+      >
+        <div>
+          <label
+            htmlFor="drive-share-link"
+            className="block text-sm font-medium text-slate-900 dark:text-zinc-100"
+          >
+            Google Drive Folder Share Link
+          </label>
+          <input
+            id="drive-share-link"
+            type="text"
+            required
+            placeholder="https://drive.google.com/drive/folders/..."
+            value={shareUrl}
+            onChange={(e) => setShareUrl(e.target.value)}
+            className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:focus:border-zinc-400"
+          />
+          <p className="mt-1.5 text-xs text-slate-500 dark:text-zinc-400">
+            Make sure the folder is shared as &ldquo;Anyone with the link → Viewer&rdquo;.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap gap-3">
+          <button
+            type="submit"
+            disabled={busy || !shareUrl.trim()}
+            className="w-full cursor-pointer rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+          >
+            {busy ? "Working..." : "Connect & Index Folder"}
+          </button>
+          {status?.folder_id || status?.share_url ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleDelete()}
+              className="w-full cursor-pointer rounded-lg border border-rose-200 bg-rose-50 px-5 py-2.5 text-sm font-medium text-rose-800 transition hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200 dark:hover:bg-rose-950/60"
+            >
+              Delete Drive Link
+            </button>
+          ) : null}
+        </div>
+      </form>
+
+      {loading ? (
+        <SkeletonCard />
+      ) : status ? (
+        <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-5 text-sm shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-slate-900 dark:text-zinc-100">
+              Connection Status
+            </span>
+            <span
+              className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold uppercase ${
+                status.connected
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-200"
+                  : status.status === "error"
+                    ? "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200"
+                    : "border-slate-200 bg-slate-100 text-slate-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+              }`}
+            >
+              {status.status.replace("_", " ")}
+            </span>
+          </div>
+
+          {status.folder_id ? (
+            <div className="space-y-1 pt-1 text-xs text-slate-600 dark:text-zinc-400">
+              <p className="break-all font-mono">Folder ID: {status.folder_id}</p>
+              <p>
+                Indexed Images:{" "}
+                <strong className="text-slate-900 dark:text-zinc-100">
+                  {status.indexed_images}
+                </strong>{" "}
+                / {status.total_images}
+              </p>
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500 dark:text-zinc-400">
+              No Google Drive folder connected yet.
+            </p>
+          )}
+
+          {status.last_error ? (
+            <p className="break-words rounded-md bg-rose-50 p-2.5 text-xs text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">
+              {status.last_error}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-zinc-100">
+            User Selfie Images ({totalSelfies})
+          </h2>
+          <button
+            type="button"
+            onClick={() => void loadSelfies()}
+            className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+          >
+            Refresh Selfies
+          </button>
+        </div>
+
+        {loading ? (
+          <SkeletonGrid count={4} />
+        ) : selfies.length === 0 ? (
+          <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+            No user selfie images stored yet.
+          </div>
+        ) : (
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {selfies.map((s) => (
+              <div
+                key={s.id}
+                className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
+              >
+                <div className="relative aspect-[4/3] bg-slate-100 dark:bg-zinc-950">
+                  <img
+                    src={getAdminSelfieImageUrl(s.id)}
+                    alt={s.filename}
+                    className="h-full w-full object-cover"
+                  />
+                  <span className="absolute top-2 right-2 rounded-full bg-black/75 px-2 py-0.5 text-[11px] font-medium text-white">
+                    {s.matched_count} match(es)
+                  </span>
+                </div>
+                <div className="space-y-2 p-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium text-slate-900 dark:text-zinc-100">
+                      {s.filename}
+                    </span>
+                    <span className="shrink-0 text-slate-400">
+                      {new Date(s.created_at).toLocaleDateString()}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={deletingSelfieId === s.id}
+                    onClick={() => void handleDeleteSelfie(s.id)}
+                    className="w-full cursor-pointer rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-800 transition hover:bg-rose-100 disabled:opacity-50 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200 dark:hover:bg-rose-950/60"
+                  >
+                    {deletingSelfieId === s.id ? "Deleting..." : "Delete"}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-zinc-100">
+            Images from Shared Drive ({totalImages})
+          </h2>
+          <button
+            type="button"
+            onClick={() => void loadImages(limit)}
+            className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+          >
+            Refresh Images
+          </button>
+        </div>
+
+        {loading ? (
+          <SkeletonGrid count={6} />
+        ) : images.length === 0 ? (
+          <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+            No images indexed from this Drive link yet.
+          </div>
+        ) : (
+          <>
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {images.map((img) => (
+                <div
+                  key={img.id}
+                  className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
+                >
+                  <div className="relative aspect-[4/3] bg-slate-100 dark:bg-zinc-950">
+                    <img
+                      src={getPublicImagePreviewUrl(img.id)}
+                      alt={img.name}
+                      loading="lazy"
+                      className="h-full w-full object-cover"
+                    />
+                    <span className="absolute top-2 right-2 rounded-full bg-black/75 px-2 py-0.5 text-[11px] font-medium text-white">
+                      {img.face_count} face(s)
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 p-3 text-xs">
+                    <span className="truncate font-medium text-slate-900 dark:text-zinc-100">
+                      {img.name}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={downloadingId === img.id}
+                      onClick={() => void handleDownloadPhoto(img.id, img.name)}
+                      className="shrink-0 cursor-pointer font-medium text-slate-700 underline disabled:opacity-50 dark:text-zinc-300"
+                    >
+                      {downloadingId === img.id ? "..." : "Download"}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {images.length < totalImages ? (
+              <div className="flex justify-center pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = limit + 48;
+                    setLimit(next);
+                    void loadImages(next);
+                  }}
+                  className="cursor-pointer rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                >
+                  Load More ({images.length} / {totalImages})
+                </button>
+              </div>
+            ) : null}
+          </>
+        )}
+      </section>
+    </div>
+  );
+}

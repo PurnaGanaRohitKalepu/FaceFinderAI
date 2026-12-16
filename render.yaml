@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: facefinder-api
+    runtime: python
+    rootDir: backend
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    preDeployCommand: alembic upgrade head
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: info
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: selfie-images
+      - key: SUPABASE_STORAGE_FOLDER
+        value: selfie images
+      - key: SELFIE_MAX_STORED_IMAGES
+        value: "100"
+      - key: SELFIE_PRUNE_COUNT
+        value: "10"
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: FACE_DETECTION_SCORE_THRESHOLD
+        value: "0.6"
+      - key: FACE_SIMILARITY_THRESHOLD
+        value: "0.48"
+      - key: TOKEN_ENCRYPTION_KEY
+        sync: false

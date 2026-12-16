@@ -1,0 +1,26 @@
+[project]
+name = "facefinder-api"
+version = "0.1.0"
+description = "FaceFinder AI FastAPI backend"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic-settings>=2.6.0",
+    "sqlalchemy>=2.0.36",
+    "alembic>=1.14.0",
+    "psycopg[binary]>=3.2.3",
+    "pgvector>=0.3.6",
+    "redis>=5.2.0",
+    "sentry-sdk[fastapi]>=2.19.0",
+    "httpx>=0.28.0",
+    "python-multipart>=0.0.12",
+    "cryptography>=44.0.0",
+    "opencv-python-headless>=4.10.0",
+    "numpy>=2.0.0",
+    "pillow>=11.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

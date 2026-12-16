@@ -1,0 +1,603 @@
+from pathlib import Path
+import tempfile
+import threading
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi.responses import StreamingResponse
+import httpx
+from pydantic import BaseModel
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.core.auth import get_optional_connection, verify_csrf_origin
+from app.core.config import get_settings
+from app.core.rate_limit import rate_limit
+from app.core.security import decrypt_token
+from app.db.session import SessionLocal, get_db
+from app.models.google_drive import (
+    DriveImage,
+    GoogleConnection,
+    SelfieUpload,
+    SharedFolderConfig,
+)
+from app.services.face_pipeline import (
+    FaceModelError,
+    check_face_alignment,
+    extract_faces_and_embeddings,
+)
+from app.services.google_drive import DRIVE_API_V3_BASE, DriveAPIError
+from app.services.google_oauth import refresh_access_token
+from app.services.selfie_search import (
+    SelfieValidationError,
+    cleanup_temp_selfie,
+    generate_face_crop_previews,
+    selection_store,
+    validate_selfie_file,
+)
+from app.services import shared_folder as sf_service
+from app.services.shared_folder import (
+    save_selfie_to_supabase,
+    search_folder_faces,
+)
+
+router = APIRouter(prefix="/api/v1", tags=["simple-drive-search"])
+
+
+class DriveShareLinkRequest(BaseModel):
+    share_url: str
+
+
+class DriveShareLinkResponse(BaseModel):
+    connected: bool
+    folder_id: str | None = None
+    share_url: str | None = None
+    status: str
+    total_images: int = 0
+    indexed_images: int = 0
+    last_error: str | None = None
+
+
+class PublicSelectFaceRequest(BaseModel):
+    selection_id: str
+    face_index: int
+
+
+def _get_active_folder(db: Session) -> SharedFolderConfig | None:
+    return db.execute(
+        select(SharedFolderConfig).order_by(SharedFolderConfig.id.desc()).limit(1)
+    ).scalar_one_or_none()
+
+
+def _get_optional_access_token(connection: GoogleConnection | None) -> str | None:
+    if connection and connection.encrypted_refresh_token:
+        try:
+            rt = decrypt_token(connection.encrypted_refresh_token)
+            return refresh_access_token(rt)
+        except Exception:
+            return None
+    return None
+
+
+@router.get("/admin/drive-link", response_model=DriveShareLinkResponse)
+def get_admin_drive_link(db: Session = Depends(get_db)) -> DriveShareLinkResponse:
+    """Return the currently connected Google Drive share link status."""
+    try:
+        cfg = _get_active_folder(db)
+    except SQLAlchemyError as exc:
+        return DriveShareLinkResponse(
+            connected=False,
+            status="error",
+            last_error=f"Database error: {exc.__class__.__name__}. Ensure PostgreSQL is running and migrations are applied.",
+        )
+    if cfg is None:
+        return DriveShareLinkResponse(connected=False, status="not_configured")
+    return DriveShareLinkResponse(
+        connected=cfg.status == "ready",
+        folder_id=cfg.folder_id,
+        share_url=cfg.share_url,
+        status=cfg.status,
+        total_images=cfg.total_images,
+        indexed_images=cfg.indexed_images,
+        last_error=cfg.last_error,
+    )
+
+
+@router.get("/admin/drive-images")
+def get_admin_drive_images(
+    limit: int = Query(default=48, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    """Return images stored from the currently connected Google Drive share link."""
+    try:
+        cfg = _get_active_folder(db)
+        if cfg is None:
+            return {"total": 0, "items": []}
+        from sqlalchemy import func
+
+        total = (
+            db.execute(
+                select(func.count(DriveImage.id)).where(
+                    DriveImage.folder_config_id == cfg.id,
+                    DriveImage.is_deleted.is_(False),
+                )
+            ).scalar()
+            or 0
+        )
+        rows = (
+            db.execute(
+                select(DriveImage)
+                .where(
+                    DriveImage.folder_config_id == cfg.id,
+                    DriveImage.is_deleted.is_(False),
+                )
+                .order_by(DriveImage.id.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+            .scalars()
+            .all()
+        )
+        return {
+            "total": total,
+            "items": [
+                {
+                    "id": r.id,
+                    "drive_file_id": r.drive_file_id,
+                    "name": r.name,
+                    "mime_type": r.mime_type,
+                    "indexing_status": r.indexing_status,
+                    "face_count": r.face_count,
+                }
+                for r in rows
+            ],
+        }
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database error: {exc.__class__.__name__}",
+        )
+
+
+@router.get("/admin/selfies")
+def get_admin_selfies(
+    limit: int = Query(default=48, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    """Return user selfie images stored in Supabase."""
+    try:
+        total = db.execute(select(func.count(SelfieUpload.id))).scalar() or 0
+        rows = (
+            db.execute(
+                select(SelfieUpload)
+                .order_by(SelfieUpload.id.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+            .scalars()
+            .all()
+        )
+        return {
+            "total": total,
+            "items": [
+                {
+                    "id": r.id,
+                    "filename": r.filename,
+                    "mime_type": r.mime_type,
+                    "size_bytes": r.size_bytes,
+                    "matched_count": r.matched_count,
+                    "storage_path": r.storage_path,
+                    "created_at": r.created_at.isoformat(),
+                }
+                for r in rows
+            ],
+        }
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database error: {exc.__class__.__name__}",
+        )
+
+
+@router.get("/admin/selfies/{selfie_id}/content")
+def get_admin_selfie_content(selfie_id: int, db: Session = Depends(get_db)):
+    """Stream or serve a stored selfie image from Supabase Storage or PostgreSQL."""
+    selfie = db.execute(
+        select(SelfieUpload).where(SelfieUpload.id == selfie_id)
+    ).scalar_one_or_none()
+    if selfie is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selfie not found")
+
+    if selfie.image_bytes:
+        return Response(content=selfie.image_bytes, media_type=selfie.mime_type)
+
+    settings = get_settings()
+    if selfie.storage_path and settings.supabase_url and settings.supabase_service_role_key:
+        encoded_path = "/".join(quote(p, safe="") for p in selfie.storage_path.split("/"))
+        obj_url = f"{settings.supabase_url.rstrip('/')}/storage/v1/object/{encoded_path}"
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(
+                obj_url,
+                headers={
+                    "Authorization": f"Bearer {settings.supabase_service_role_key}",
+                    "apikey": settings.supabase_service_role_key,
+                },
+            )
+        if resp.status_code == 200:
+            return Response(content=resp.content, media_type=selfie.mime_type)
+
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selfie image data missing")
+
+
+@router.delete("/admin/selfies/{selfie_id}", dependencies=[Depends(verify_csrf_origin)])
+def delete_admin_selfie(selfie_id: int, db: Session = Depends(get_db)) -> dict[str, int | bool]:
+    """Delete a selfie from Supabase Storage (if present) and the selfie_uploads DB table."""
+    selfie = db.execute(
+        select(SelfieUpload).where(SelfieUpload.id == selfie_id)
+    ).scalar_one_or_none()
+    if selfie is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selfie not found")
+
+    sf_service.delete_supabase_storage_object(selfie.storage_path)
+
+    db.delete(selfie)
+    db.commit()
+    return {"deleted": True, "id": selfie_id}
+
+
+def _run_background_folder_index(
+    share_url: str,
+    access_token: str | None,
+    prefetched_items: list[dict],
+) -> None:
+    with SessionLocal() as bg_db:
+        try:
+            sf_service.sync_and_index_shared_folder(
+                db=bg_db,
+                share_url=share_url,
+                access_token=access_token,
+                prefetched_items=prefetched_items,
+            )
+        except Exception:
+            pass
+
+
+@router.post(
+    "/admin/drive-link",
+    response_model=DriveShareLinkResponse,
+    dependencies=[Depends(verify_csrf_origin), Depends(rate_limit("admin_link", 10, 60))],
+)
+def connect_admin_drive_link(
+    payload: DriveShareLinkRequest,
+    connection: GoogleConnection | None = Depends(get_optional_connection),
+    db: Session = Depends(get_db),
+) -> DriveShareLinkResponse:
+    """Admin endpoint: connect a Google Drive share link and start indexing its images."""
+    access_token = _get_optional_access_token(connection)
+    try:
+        folder_id = sf_service.extract_folder_id(payload.share_url)
+        items = sf_service.list_shared_folder_images(folder_id, access_token=access_token)
+
+        # For small folders (<= 10 images), index synchronously so tests/small galleries finish immediately
+        if len(items) <= 10:
+            cfg = sf_service.sync_and_index_shared_folder(
+                db=db,
+                share_url=payload.share_url,
+                access_token=access_token,
+                prefetched_items=items,
+            )
+            return DriveShareLinkResponse(
+                connected=True,
+                folder_id=cfg.folder_id,
+                share_url=cfg.share_url,
+                status=cfg.status,
+                total_images=cfg.total_images,
+                indexed_images=cfg.indexed_images,
+            )
+
+        cfg = _get_active_folder(db)
+        if cfg is None:
+            cfg = SharedFolderConfig(
+                share_url=payload.share_url.strip(),
+                folder_id=folder_id,
+                status="indexing",
+                total_images=len(items),
+                indexed_images=0,
+            )
+            db.add(cfg)
+        else:
+            cfg.share_url = payload.share_url.strip()
+            cfg.folder_id = folder_id
+            cfg.status = "indexing"
+            cfg.total_images = len(items)
+            cfg.indexed_images = 0
+            cfg.last_error = None
+        db.commit()
+        db.refresh(cfg)
+
+        threading.Thread(
+            target=_run_background_folder_index,
+            args=(payload.share_url, access_token, items),
+            daemon=True,
+        ).start()
+
+        return DriveShareLinkResponse(
+            connected=False,
+            folder_id=cfg.folder_id,
+            share_url=cfg.share_url,
+            status=cfg.status,
+            total_images=cfg.total_images,
+            indexed_images=cfg.indexed_images,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except DriveAPIError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                f"Database is not connected ({exc.__class__.__name__}). "
+                "Set DATABASE_URL in .env to your Supabase PostgreSQL URI and run 'alembic upgrade head'."
+            ),
+        )
+
+
+@router.delete(
+    "/admin/drive-link",
+    response_model=DriveShareLinkResponse,
+    dependencies=[Depends(verify_csrf_origin)],
+)
+def delete_admin_drive_link(db: Session = Depends(get_db)) -> DriveShareLinkResponse:
+    """Delete the stored Google Drive share link and its indexed folder metadata."""
+    try:
+        db.execute(delete(SharedFolderConfig))
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error while deleting Drive link: {exc.__class__.__name__}",
+        )
+    return DriveShareLinkResponse(connected=False, status="not_configured")
+
+
+@router.post(
+    "/public/selfie-search",
+    dependencies=[Depends(verify_csrf_origin), Depends(rate_limit("public_selfie", 20, 60))],
+)
+async def public_selfie_search(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """User endpoint: store selfie in Supabase, match against connected Drive folder, return photos."""
+    cfg = _get_active_folder(db)
+    if cfg is None or cfg.status == "error":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No Google Drive share link is connected yet. Ask the admin to connect a folder.",
+        )
+    if cfg.status == "indexing" and cfg.indexed_images == 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Gallery is starting to index ({cfg.total_images} images found). Please try again in a few seconds.",
+        )
+
+    settings = get_settings()
+    tmp = tempfile.NamedTemporaryFile(delete=False, prefix="selfie_", suffix=".img")
+    tmp_path = Path(tmp.name)
+    tmp.close()
+
+    try:
+        chunks: list[bytes] = []
+        total_bytes = 0
+        with tmp_path.open("wb") as handle:
+            while True:
+                chunk = await file.read(65_536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > settings.max_selfie_size_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail="Selfie exceeds maximum allowed size.",
+                    )
+                handle.write(chunk)
+                chunks.append(chunk)
+
+        detected_mime = validate_selfie_file(tmp_path, settings.max_selfie_size_bytes)
+        raw_bytes = b"".join(chunks)
+
+        # Store selfie in Supabase (Storage bucket if configured + Postgres selfie_uploads)
+        selfie_record = save_selfie_to_supabase(
+            db=db,
+            folder_config_id=cfg.id,
+            filename=file.filename or "selfie.jpg",
+            mime_type=detected_mime,
+            raw_bytes=raw_bytes,
+        )
+
+        try:
+            detected = extract_faces_and_embeddings(tmp_path, include_query_variants=True)
+        except TypeError:
+            detected = extract_faces_and_embeddings(tmp_path)
+        if not detected:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="No face detected in your selfie. Please take a clearer photo.",
+            )
+
+        if len(detected) > 1:
+            previews = generate_face_crop_previews(tmp_path, detected)
+            selection_id = selection_store.put(
+                connection_id=0,  # public folder scope
+                source_type=f"selfie:{selfie_record.id}",
+                faces=detected,
+                ttl_seconds=settings.selfie_selection_ttl_seconds,
+            )
+            return {
+                "status": "select_face",
+                "faces_detected": len(detected),
+                "selection_id": selection_id,
+                "selectable_faces": [
+                    {
+                        "index": i,
+                        "confidence": round(f.confidence, 4),
+                        "quality_reason": f.quality_reason,
+                        "crop_data_url": previews[i],
+                    }
+                    for i, f in enumerate(detected)
+                ],
+                "results": [],
+            }
+
+        results = search_folder_faces(
+            db=db,
+            folder_config_id=cfg.id,
+            query_embedding=detected[0].embedding,
+            query_embeddings=detected[0].query_variants,
+        )
+        selfie_record.matched_count = len(results)
+        db.commit()
+
+        return {
+            "status": "completed",
+            "faces_detected": 1,
+            "selfie_id": selfie_record.id,
+            "folder_status": cfg.status,
+            "indexed_images": cfg.indexed_images,
+            "total_images": cfg.total_images,
+            "results": results,
+        }
+    except SelfieValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except FaceModelError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    finally:
+        cleanup_temp_selfie(tmp_path)
+
+
+@router.post("/public/selfie-search/select", dependencies=[Depends(verify_csrf_origin)])
+def public_selfie_select(
+    payload: PublicSelectFaceRequest,
+    db: Session = Depends(get_db),
+):
+    """Complete multi-face selfie search for the connected Google Drive folder."""
+    cfg = _get_active_folder(db)
+    if cfg is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No Drive folder configured.")
+
+    pending = selection_store.pop(payload.selection_id, connection_id=0)
+    if pending is None or not (0 <= payload.face_index < len(pending.faces)):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selection expired.")
+
+    chosen = pending.faces[payload.face_index]
+    results = search_folder_faces(
+        db=db,
+        folder_config_id=cfg.id,
+        query_embedding=chosen.embedding,
+        query_embeddings=chosen.query_variants,
+    )
+    if pending.source_type.startswith("selfie:"):
+        sid = int(pending.source_type.split(":", 1)[1])
+        rec = db.execute(select(SelfieUpload).where(SelfieUpload.id == sid)).scalar_one_or_none()
+        if rec is not None:
+            rec.matched_count = len(results)
+            db.commit()
+
+    return {
+        "status": "completed",
+        "faces_detected": len(pending.faces),
+        "results": results,
+    }
+
+
+@router.post("/public/face-position")
+async def public_check_face_position(file: UploadFile = File(...)):
+    """Check whether the user's face is aligned inside the circular selfie frame."""
+    raw = await file.read(1_048_577)
+    if not raw or len(raw) > 1_048_576:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid frame size.")
+    try:
+        return check_face_alignment(raw)
+    except FaceModelError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+
+
+@router.get("/public/images/{drive_image_id}/content")
+def stream_public_folder_image(
+    drive_image_id: int,
+    download: bool = Query(default=False),
+    connection: GoogleConnection | None = Depends(get_optional_connection),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """Stream an image belonging to the admin-connected Drive share folder."""
+    cfg = _get_active_folder(db)
+    if cfg is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No Drive folder configured.")
+
+    image = db.execute(
+        select(DriveImage).where(
+            DriveImage.id == drive_image_id,
+            DriveImage.folder_config_id == cfg.id,
+            DriveImage.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+    if image is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+
+    settings = get_settings()
+    access_token = _get_optional_access_token(connection)
+    headers = {"Authorization": f"Bearer {access_token}"} if access_token else {}
+    params: dict[str, str] = {"alt": "media", "supportsAllDrives": "true"}
+    if not access_token:
+        params["key"] = settings.google_api_key
+
+    def _iter():
+        with httpx.Client(timeout=60.0, follow_redirects=True) as client:
+            if not download:
+                meta = client.get(
+                    f"{DRIVE_API_V3_BASE}/files/{image.drive_file_id}",
+                    headers=headers,
+                    params={
+                        "fields": "thumbnailLink",
+                        "supportsAllDrives": "true",
+                        **({"key": settings.google_api_key} if not access_token else {}),
+                    },
+                )
+                thumb = meta.json().get("thumbnailLink") if meta.status_code == 200 else None
+                if thumb:
+                    preview_url = thumb.replace("=s220", "=s1200")
+                    with client.stream("GET", preview_url, headers=headers) as resp:
+                        if resp.status_code == 200:
+                            for chunk in resp.iter_bytes(chunk_size=65_536):
+                                if chunk:
+                                    yield chunk
+                            return
+
+            with client.stream(
+                "GET",
+                f"{DRIVE_API_V3_BASE}/files/{image.drive_file_id}",
+                headers=headers,
+                params=params,
+            ) as resp:
+                if resp.status_code != 200:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Drive returned HTTP {resp.status_code}",
+                    )
+                for chunk in resp.iter_bytes(chunk_size=65_536):
+                    if chunk:
+                        yield chunk
+
+    disposition = "attachment" if download else "inline"
+    safe_name = image.name.replace('"', "")
+    return StreamingResponse(
+        _iter(),
+        media_type=image.mime_type or "application/octet-stream",
+        headers={"Content-Disposition": f'{disposition}; filename="{safe_name}"'},
+    )
