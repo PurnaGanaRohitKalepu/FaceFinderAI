@@ -269,7 +269,7 @@ export default function UserLandingPage() {
   const previewPhoto = previewIdx !== null ? results[previewIdx] ?? null : null;
   const ringBorderClass = facePos.aligned
     ? "border-emerald-500 ring-4 ring-emerald-500/30"
-    : "border-rose-500 ring-4 ring-rose-500/25";
+    : "border-white/40";
 
   return (
     <div className="w-full space-y-6">
@@ -323,7 +323,7 @@ export default function UserLandingPage() {
         <div className="fixed inset-0 z-40 flex flex-col items-center justify-center space-y-6 bg-zinc-950 p-6 text-zinc-50">
           {cameraBlocked ? (
             <div className="w-full max-w-sm space-y-5 text-center">
-              <div className="mx-auto flex h-64 w-64 items-center justify-center rounded-full border-4 border-dashed border-rose-500 bg-zinc-900 p-6 text-center text-xs text-zinc-300">
+              <div className="mx-auto flex h-64 w-64 items-center justify-center rounded-full border-2 border-dashed border-zinc-700 bg-zinc-900 p-6 text-center text-xs text-zinc-300">
                 Live browser camera requires HTTPS on mobile Wi-Fi. Open the page over HTTPS or tap
                 &ldquo;Open Phone Camera&rdquo; below.
               </div>
@@ -361,7 +361,7 @@ export default function UserLandingPage() {
                 />
                 <div
                   className={`pointer-events-none absolute inset-5 rounded-full border-2 border-dashed transition-colors duration-200 ${
-                    facePos.aligned ? "border-emerald-400/90" : "border-rose-400/80"
+                    facePos.aligned ? "border-emerald-400/90" : "border-white/35"
                   }`}
                 />
               </div>
@@ -370,12 +370,12 @@ export default function UserLandingPage() {
                 className={`inline-flex items-center gap-2 rounded-full border px-4 py-2 text-xs font-semibold transition-colors duration-200 ${
                   facePos.aligned
                     ? "border-emerald-700 bg-emerald-950/70 text-emerald-200"
-                    : "border-rose-700 bg-rose-950/70 text-rose-200"
+                    : "border-zinc-700 bg-zinc-900/80 text-zinc-200"
                 }`}
               >
                 <span
                   className={`h-2.5 w-2.5 rounded-full ${
-                    facePos.aligned ? "bg-emerald-400" : "bg-rose-400"
+                    facePos.aligned ? "bg-emerald-400" : "bg-zinc-400"
                   }`}
                 />
                 {POSITION_HINTS[facePos.reason] || "Position your face inside the circle"}
