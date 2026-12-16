@@ -21,4 +21,4 @@ RUN python -c "from app.services.face_pipeline import resolve_model_paths; resol
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["python", "start.py"]

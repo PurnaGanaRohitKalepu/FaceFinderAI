@@ -43,7 +43,7 @@ Event & wedding photo finder built with a **Next.js** frontend (`frontend/`) and
   1. Connect your repository as a Web Service (or Blueprint using `render.yaml`) with **Root Directory** = `backend`.
   2. **Build Command**: `pip install -r requirements.txt` (or use `Dockerfile`).
   3. **Pre-Deploy Command**: `alembic upgrade head`.
-  4. **Start Command**: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
+  4. **Start Command**: `python start.py`.
   5. **Health Check Path**: `/health`.
 - **Railway**:
   1. Create a service from your repository with **Root Directory** = `backend` (uses `backend/Dockerfile` and `backend/railway.toml`).
