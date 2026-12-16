@@ -77,7 +77,14 @@ export default function AdminPage() {
   useEffect(() => {
     if (status?.status !== "indexing") return;
     const t = setInterval(() => {
-      void fetchAdminDriveLink().then(setStatus).catch(() => {});
+      void fetchAdminDriveLink()
+        .then((next) => {
+          setStatus(next);
+          if (next.status === "ready") {
+            setMsg(`Drive folder ready: ${next.indexed_images} of ${next.total_images} image(s) indexed.`);
+          }
+        })
+        .catch(() => {});
       void loadImages(limit);
     }, 3000);
     return () => clearInterval(t);

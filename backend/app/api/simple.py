@@ -232,82 +232,6 @@ def get_admin_selfie_content(selfie_id: int, db: Session = Depends(get_db)):
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selfie image data missing")
 
 
-def _auto_sync_before_search(
-    db: Session,
-    cfg: SharedFolderConfig,
-    access_token: str | None = None,
-) -> SharedFolderConfig:
-    """Best-effort incremental Drive sync before running a selfie search so new uploads appear."""
-    try:
-        updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
-            db=db,
-            config=cfg,
-            access_token=access_token,
-            max_inline=15,
-            min_interval_seconds=10.0,
-        )
-        if needs_bg and all_items:
-            threading.Thread(
-                target=_run_background_folder_index,
-                args=(updated_cfg.share_url, access_token, all_items),
-                daemon=True,
-            ).start()
-        return updated_cfg
-    except Exception:
-        return cfg
-
-
-@router.post(
-    "/admin/drive-link/refresh",
-    response_model=DriveShareLinkResponse,
-    dependencies=[Depends(verify_csrf_origin), Depends(rate_limit("admin_link", 15, 60))],
-)
-def refresh_admin_drive_link(
-    connection: GoogleConnection | None = Depends(get_optional_connection),
-    db: Session = Depends(get_db),
-) -> DriveShareLinkResponse:
-    """Admin endpoint: re-scan connected Drive folder and index newly added or modified images."""
-    cfg = _get_active_folder(db)
-    if cfg is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No Google Drive share link is connected yet.",
-        )
-
-    access_token = _get_optional_access_token(connection)
-    try:
-        updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
-            db=db,
-            config=cfg,
-            access_token=access_token,
-            max_inline=15,
-            min_interval_seconds=0.0,
-        )
-        if needs_bg and all_items:
-            threading.Thread(
-                target=_run_background_folder_index,
-                args=(updated_cfg.share_url, access_token, all_items),
-                daemon=True,
-            ).start()
-        return DriveShareLinkResponse(
-            connected=updated_cfg.status == "ready",
-            folder_id=updated_cfg.folder_id,
-            share_url=updated_cfg.share_url,
-            status=updated_cfg.status,
-            total_images=updated_cfg.total_images,
-            indexed_images=updated_cfg.indexed_images,
-            last_error=updated_cfg.last_error,
-        )
-    except DriveAPIError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
-    except SQLAlchemyError as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Database error while refreshing Drive folder: {exc.__class__.__name__}",
-        )
-
-
 @router.delete("/admin/selfies/{selfie_id}", dependencies=[Depends(verify_csrf_origin)])
 def delete_admin_selfie(selfie_id: int, db: Session = Depends(get_db)) -> dict[str, int | bool]:
     """Delete a selfie from Supabase Storage (if present) and the selfie_uploads DB table."""
@@ -423,13 +347,64 @@ def connect_admin_drive_link(
         )
 
 
+def _run_background_refresh(access_token: str | None) -> None:
+    with SessionLocal() as bg_db:
+        try:
+            bg_cfg = _get_active_folder(bg_db)
+            if bg_cfg is None:
+                return
+            updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
+                db=bg_db,
+                config=bg_cfg,
+                access_token=access_token,
+                max_inline=15,
+                min_interval_seconds=0.0,
+            )
+            if needs_bg and all_items:
+                sf_service.sync_and_index_shared_folder(
+                    db=bg_db,
+                    share_url=updated_cfg.share_url,
+                    access_token=access_token,
+                    prefetched_items=all_items,
+                )
+        except Exception:
+            pass
+
+
+def _folder_existing_count(db: Session, folder_config_id: int) -> int:
+    return (
+        db.execute(
+            select(func.count(DriveImage.id)).where(DriveImage.folder_config_id == folder_config_id)
+        ).scalar()
+        or 0
+    )
+
+
 def _auto_sync_before_search(
     db: Session,
     cfg: SharedFolderConfig,
     access_token: str | None = None,
 ) -> SharedFolderConfig:
     """Best-effort incremental Drive sync before running a selfie search so new uploads appear."""
+    if cfg.status == "indexing":
+        return cfg
     try:
+        # Large galleries (> 50 existing photos) sync asynchronously so selfie search never hits 30s proxy timeouts.
+        if _folder_existing_count(db, cfg.id) > 50:
+            import time
+
+            now = time.monotonic()
+            with sf_service._SYNC_CHECK_LOCK:
+                last = sf_service._LAST_AUTO_SYNC_BY_FOLDER.get(cfg.id, 0.0)
+                if now - last >= 30.0:
+                    sf_service._LAST_AUTO_SYNC_BY_FOLDER[cfg.id] = now
+                    threading.Thread(
+                        target=_run_background_refresh,
+                        args=(access_token,),
+                        daemon=True,
+                    ).start()
+            return cfg
+
         updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
             db=db,
             config=cfg,
@@ -466,7 +441,40 @@ def refresh_admin_drive_link(
         )
 
     access_token = _get_optional_access_token(connection)
+    if cfg.status == "indexing":
+        return DriveShareLinkResponse(
+            connected=False,
+            folder_id=cfg.folder_id,
+            share_url=cfg.share_url,
+            status=cfg.status,
+            total_images=cfg.total_images,
+            indexed_images=cfg.indexed_images,
+            last_error=cfg.last_error,
+        )
+
     try:
+        # For large folders (> 50 images), run Drive scan + incremental indexing in background
+        # immediately so reverse proxies (Next.js / Render) never time out at 30s.
+        if _folder_existing_count(db, cfg.id) > 50:
+            cfg.status = "indexing"
+            cfg.last_error = None
+            db.commit()
+            db.refresh(cfg)
+            threading.Thread(
+                target=_run_background_refresh,
+                args=(access_token,),
+                daemon=True,
+            ).start()
+            return DriveShareLinkResponse(
+                connected=False,
+                folder_id=cfg.folder_id,
+                share_url=cfg.share_url,
+                status=cfg.status,
+                total_images=cfg.total_images,
+                indexed_images=cfg.indexed_images,
+                last_error=cfg.last_error,
+            )
+
         updated_cfg, all_items, needs_bg = sf_service.sync_incremental_folder_updates(
             db=db,
             config=cfg,
